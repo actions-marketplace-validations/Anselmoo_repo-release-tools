@@ -21,7 +21,13 @@ summary first, followed by the details needed to act on the result.
 - `sync-status` reports unresolved conflicts and ahead/behind drift against a
   sync base.
 - `check-dirty-tree` exits non-zero when the worktree is dirty, which makes it
-  useful for hooks and CI.
+  useful for hooks and CI. `--ignore-generated` lists `[tool.rrt.git].generated`
+  paths instead of failing on them.
+- `commits-since` lists commits in `<ref>..HEAD`; `--exclude` leaves out commits
+  that only touch the given pathspecs, so a file that records HEAD can skip itself.
+- `generated` lists the paths rrt owns: tracked files matching
+  `[tool.rrt.git].generated`, the `.rrt/*.toml` state files and the docs-map
+  targets. `--json` prints one object with each path's source.
 
 ### Commit drafting
 
@@ -42,6 +48,12 @@ summary first, followed by the details needed to act on the result.
 - `rebootstrap` backs up `.git`, reinitializes the repository, and creates a
   fresh history snapshot or empty bootstrap commit.
 - `purge-cache` expires reflogs and runs `git gc` to reclaim local cache space.
+- `land` fast-forwards `--onto`, removes the branch's worktree and deletes the
+  branch in one process. All checks run before any change, and a re-run after a
+  failure skips the steps that already finished.
+- `catch-up` previews a merge of the default branch into the current branch.
+  `--apply` merges it and regenerates the rrt-owned files in the merge commit.
+  It never pushes and never rebases.
 
 ### Publish
 
@@ -74,6 +86,12 @@ $ rrt git squash-local --base-ref origin/main "ship parser"
 $ rrt git rebootstrap --yes-i-know-this-destroys-history --dry-run
 $ rrt git purge-cache --dry-run
 $ rrt git backport-from-target demo
+$ rrt git land feat/parser --restore-generated --dry-run
+$ rrt git catch-up
+$ rrt git catch-up --dry-run
+$ rrt git catch-up --apply
+$ rrt git commits-since v1.2.0 --exclude-generated --count
+$ rrt git generated --json
 ```
 
 ## Safety notes
@@ -84,6 +102,10 @@ $ rrt git backport-from-target demo
   when that is intended.
 - `rebootstrap` also guards against accidental use on repositories with
   configured remotes unless explicitly allowed.
+- `land` never pushes and never uses `--force`; `--restore-generated` only
+  discards paths listed in `[tool.rrt.git].generated`.
+- `catch-up` refuses a dirty worktree and any conflict rrt cannot resolve. When a
+  merge it started cannot finish, it aborts and restores the repository.
 """
 
 from __future__ import annotations
@@ -92,8 +114,10 @@ import argparse
 
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.commands.git_backport import register_backport
+from repo_release_tools.commands.git_catch_up import register_catch_up
 from repo_release_tools.commands.git_commit import register_commit
 from repo_release_tools.commands.git_inspect import register_inspect
+from repo_release_tools.commands.git_land import register_land
 from repo_release_tools.commands.git_sync import register_sync
 
 GIT_EPILOG = (
@@ -102,6 +126,8 @@ GIT_EPILOG = (
     '  $ rrt git commit --type fix "make output clearer"\n'
     "  $ rrt git sync\n"
     "  $ rrt git undo-safe\n"
+    "  $ rrt git land feat/parser --dry-run\n"
+    "  $ rrt git commits-since v1.2.0 --exclude HANDOFF.md\n"
     "  $ rrt git publish-snapshot --remote mirror --dry-run\n"
     "  $ rrt git backport-from-target demo"
 )
@@ -125,4 +151,6 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     register_inspect(git_sub)
     register_commit(git_sub)
     register_sync(git_sub)
+    register_land(git_sub)
+    register_catch_up(git_sub)
     register_backport(git_sub)

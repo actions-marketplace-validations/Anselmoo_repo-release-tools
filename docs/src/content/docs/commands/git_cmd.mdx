@@ -20,16 +20,36 @@ summary first, followed by the details needed to act on the result.
 ## Workflow map
 
 - **Inspect**: `rrt git status`, `diff`, `log`, `doctor`, `sync-status`,
-  `check-dirty-tree`
+  `check-dirty-tree` (`--ignore-generated`), `commits-since`
 - **Draft commits**: `rrt git commit`, `commit-all`, `squash-local`
 - **Move and sync**: `rrt git sync`, `move`, `undo-safe`, `rebootstrap`
-- **Branch workflows**: `rrt branch new`, `rescue`, `rename`
+- **Branch workflows**: `rrt branch new`, `rescue`, `rename`, and `rrt git land`
+  to fast-forward, remove the worktree, and delete the branch in one process
+- **Catch up**: `rrt git catch-up` previews a merge of the default branch into
+  the current branch. `--apply` merges and regenerates the rrt-owned files in
+  the merge commit
 - **Publish**: `rrt git publish-snapshot` force-pushes a single-commit,
   no-history snapshot of tracked content to a secondary remote (e.g. a public
   mirror); `--exclude` drops specific paths (secrets, internal docs) from
   that snapshot. `rrt git backport-from-target` is the read-only counterpart:
   it fetches a publish target and lists commits pending backport to the
   primary, along with the exact commands to cherry-pick them manually.
+
+## Generated paths
+
+`[tool.rrt.git].generated` lists files that tooling or hooks regenerate. Each
+entry is a git glob pathspec anchored at the repository root. A `*` stops at
+`/`, while `**` crosses directories. The list is empty unless you declare it.
+
+```toml
+[tool.rrt.git]
+generated = ["HANDOFF.md", ".rrt/*.lock.toml"]
+```
+
+Git does the matching on every surface, so a pattern means the same everywhere.
+`check-dirty-tree --ignore-generated` lists matching paths instead of failing.
+`land --restore-generated` restores tracked matches and deletes untracked ones.
+`commits-since --exclude-generated` leaves matching paths out of the count.
 
 ## Responsibilities
 
@@ -49,6 +69,12 @@ summary first, followed by the details needed to act on the result.
   rewrite history, with `rebootstrap` requiring explicit confirmation.
 - **Validation**: Refuses to continue in unsafe states, such as unresolved
   conflicts or in-progress merges.
+- **Latest tag lookup**: `latest_tag` and `latest_final_tag` pick a group's
+  newest release tag. Only tags starting with the group's `tag_prefix` count.
+  The remainder must parse as SemVer or CalVer; anything else is skipped.
+  Tags sort by version precedence, so `v1.0.0` beats `v1.0.0-rc.2`.
+  `latest_final_tag` ignores pre-releases. `rrt bump`, `rrt release notes` and
+  `rrt tag` all share this lookup.
 
 ## Examples
 
@@ -57,8 +83,85 @@ summary first, followed by the details needed to act on the result.
 - `rrt git sync --dry-run`
 - `rrt git squash-local --base-ref origin/main "ship parser"`
 - `rrt git rebootstrap --yes-i-know-this-destroys-history --dry-run`
+- `rrt git land feat/parser --restore-generated`
+- `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
+- `rrt git check-dirty-tree --ignore-generated`
+- `rrt git catch-up`
+- `rrt git catch-up --dry-run`
+- `rrt git catch-up --apply`
+- `rrt git catch-up --base origin/develop --no-fetch --json`
 
-## See also
+## Caveats
+
+- `undo-safe` and `rebootstrap` rewrite repository history. `rebootstrap`
+  requires explicit confirmation before it destroys anything.
+- `sync` and `move` stash your local changes automatically and restore them
+  afterwards. The working tree is touched even on a run you expected to be
+  read-only.
+- `rrt git commit` only infers the commit type from the branch when that
+  branch follows the conventional `type/slug` format.
+- These commands refuse to continue in unsafe states, such as unresolved
+  conflicts or an in-progress merge.
+- The latest-tag lookup matches the prefix literally, not as a glob. With
+  prefix `v`, a tag named `vnext` is ignored rather than breaking the range.
+  Build metadata never decides precedence; equal versions fall back to tag name.
+- `land` is local only and never pushes. It deletes the branch with `-D` only
+  after checking that `--onto` contains it, because `-d` checks against HEAD.
+- `catch-up` previews by default, and only `--apply` merges. `--dry-run` spells
+  out the default and cannot be combined with `--apply`. It never pushes
+  and never rebases.
+- `catch-up` refuses a dirty worktree. Untracked files count, whatever
+  `status.showUntrackedFiles` says. It also refuses a merge or rebase in progress.
+- `catch-up` resolves a conflict in an rrt-owned file. In `.rrt/gates.toml` it
+  takes the union of both sides. In a docs-map file it takes the current
+  branch's side of each conflict hunk inside the `rrt-docs-map` anchors.
+  `rrt docs map` then regenerates those blocks.
+- Any other rrt state file (the docs lock, the tree manifest and the
+  architecture baseline) and any path in `[tool.rrt.git].generated` take
+  the default-branch version. A writer rebuilds it only where one exists.
+  The tree lock and the docs map always have one. The artifacts, drift and health
+  locks have one when they conflicted. A generated path has one when a generator is
+  configured. State files that no writer rebuilds, such as
+  `.rrt/architecture.baseline.toml`, and generated paths without a generator
+  keep the default-branch version and print a warning.
+- `catch-up` refuses a conflict in a file rrt does not own. That includes
+  hand-written `.rrt/` files such as `.rrt/templates/**`. It also refuses
+  gates entries with different purposes and docs-map prose outside the anchors.
+- `catch-up --apply` always runs the tree-lock and docs-map writers once the
+  repository has them. The artifacts, drift and health writers run only when
+  their lock conflicted. A configured generator runs only when its generated path
+  conflicted. Files these writers create are staged into the merge commit. If
+  anything would miss the merge commit, it aborts and restores the repo.
+- The merge commit carries the subject git writes for merging the base by name,
+  such as `Merge remote-tracking branch 'origin/main'`. It still merges the exact
+  commit the plan resolved.
+- A commit hook that fails during `--apply` aborts the merge. The error shows the
+  full hook output. A hook that edits files must be run and its fixes committed
+  first.
+- An abort removes only the new untracked files that rrt owns. Another file that
+  appeared during the run stays in place and is named in a warning.
+- On a branch that is already up to date, the preview lists no writers and
+  does not ask for `--apply`, and `regenerated` is empty.
+- The `catch-up` preview predicts with the pre-merge config. `--apply` plans
+  from the merged config, so a merge that changes `[tool.rrt]` can regenerate
+  more than the preview listed.
+- `catch-up --json` prints one object with `base`, `dry_run`, `merged`,
+  `conflicts_resolved`, `refused`, `regenerated`, `warnings`, `commit` and `error`.
+  The exit code is 0 or 1.
+- A file that records HEAD can never be committed current. Exclude it with
+  `commits-since --exclude`, and "one commit behind" becomes its resting state.
+- Shell exit codes hide errors that rrt reports explicitly. After a pipeline,
+  `$?` is the last element's exit, so gate lines run with `pipefail`.
+- `grep -q` exits 2 on a missing file and 1 on no match. An `if` reads both
+  as false.
+- `git merge-base --is-ancestor` exits 128 on error. The `is_ancestor` helper
+  raises on it instead of answering "no".
+- `git add <dir>` refuses a gitignored directory even when files inside are
+  tracked. Use `git add -u <dir>` for tracked files there.
+- zsh does not word-split unquoted variables. `rrt gate run` executes string
+  lines through explicit `bash`, never the caller's shell.
+
+## Related docs
 
 - [Conventional branches](/repo-release-tools/commands/branch/)
 - [Generated CLI reference](/repo-release-tools/commands/rrt-cli/)

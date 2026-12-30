@@ -1,6 +1,6 @@
 [project]
 name = "repo-release-tools"
-version = "1.17.1"
+version = "2.0.0"
 description = "Config-driven branch and release helpers for Git repositories"
 readme = "README.md"
 license = "MIT"
@@ -40,7 +40,7 @@ rrt-mcp = "repo_release_tools.mcp.server:main"
 mcp = ["fastmcp[apps]>=3.3.0"]
 
 [build-system]
-requires = ["uv_build>=0.9.26,<0.13.0"]
+requires = ["uv_build>=0.9.26,<0.15.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -67,8 +67,9 @@ dev = [
     "pytest>=8.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.14.0",
-    "ty>=0.0.26",
+    "ty>=1.4.0",
     "libcst>=0.4.0",
+    "packaging>=24",
 ]
 
 [tool.poe.groups.docs]
@@ -440,6 +441,19 @@ languages = ["python"]
 warn_days = 180
 error_days = 0
 
+[tool.rrt.tree]
+gates = [
+    "src/**",
+    "tests/**",
+    "docs/**",
+    ".github/**",
+    ".claude/**",
+    "analysis/**",
+    "actions/**",
+    "evals/**",
+    "scripts/**",
+]
+
 [tool.rrt.docs]
 mirror_src_tree = true
 docs_dir = "docs"
@@ -462,6 +476,12 @@ stubs = [
     "commands/env_cmd",
     "commands/init",
 ]
+
+# Published-docstring skeleton contract. A bare table opts in: the dataclass
+# defaults in config/model.py are this repo's contract. Enforced by
+# `rrt docs publish` and `rrt docs check` via docs/skeleton.py.
+[tool.rrt.docs.skeleton]
+root = "src"
 
 [[tool.rrt.docs.shared_blocks]]
 anchor_id = "page-header"
@@ -553,9 +573,9 @@ output-format = "full"
 
 [tool.ty.rules]
 possibly-unresolved-reference = "error"
-unresolved-import = "error"
+import-not-found = "error"
 missing-argument = "error"
-invalid-return-type = "error"
+invalid-explicit-return = "error"
 unused-ignore-comment = "warn"
 
 [tool.pytest.ini_options]

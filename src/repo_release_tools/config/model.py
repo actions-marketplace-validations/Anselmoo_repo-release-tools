@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from textwrap import dedent
 
+from repo_release_tools.conventions import BUILTIN_BRANCH_TYPES, TypeRegistry
 from repo_release_tools.state import DOCS_LOCK_DEFAULT, DOCS_MAP_LOCK_DEFAULT
 from repo_release_tools.sync.providers import PROVIDERS as VALID_UPSTREAM_PROVIDERS  # noqa: F401
+from repo_release_tools.version.scheme import VERSION_SCHEMES
+from repo_release_tools.version.semver import DEFAULT_PRERELEASE_BASE, PRERELEASE_BASES
 
 DEFAULT_RELEASE_BRANCH = "release/v{version}"
 DEFAULT_CHANGELOG = "CHANGELOG.md"
 DEFAULT_CHANGELOG_WORKFLOW = "incremental"
+DEFAULT_TAG_PREFIX = "v"
 DEFAULT_LOCK_COMMAND = ["uv", "lock", "-U"]
 DEFAULT_GENERIC_LOCK_COMMAND: list[str] = []
 VALID_CHANGELOG_WORKFLOWS = frozenset({"incremental", "squash"})
+# Decision D-1: which core a pre-release channel targets when started from a FINAL
+# version. Mirrors version.semver.PRERELEASE_BASES so config, CLI and MCP agree.
+VALID_PRERELEASE_BASES = frozenset(PRERELEASE_BASES)
+# Issue #259 T1.2: the grammar a version group's version follows. Mirrors
+# version.scheme.VERSION_SCHEMES so config, CLI (--scheme) and MCP (scheme) agree.
+VALID_VERSION_SCHEMES = frozenset(VERSION_SCHEMES)
+# Issue #271 decision D-6: whether a pre-release or dev bump moves pin targets.
+PIN_POLICY_FINAL_ONLY = "final-only"
+PIN_POLICY_ALL = "all"
+DEFAULT_PIN_POLICY = PIN_POLICY_FINAL_ONLY
+VALID_PIN_POLICIES = frozenset({PIN_POLICY_FINAL_ONLY, PIN_POLICY_ALL})
 
 # Well-known changelog filenames probed in order when autodetecting.
 CHANGELOG_CANDIDATES = (
@@ -85,29 +100,8 @@ _IGNORE_DIR_NAMES: frozenset[str] = frozenset(
 _PYTHON_VERSION_VAR_RE: re.Pattern[str] = re.compile(r"(?m)^\s*__version__\s*=\s*['\"]")
 
 # Branch type prefixes that are built-in and must not appear in extra_branch_types.
-# Mirrors CONVENTIONAL_TYPES, MAGIC_BRANCH_TYPES, and BOT_BRANCH_TYPES from hooks.py.
-_RESERVED_BRANCH_TYPES = frozenset(
-    {
-        # conventional commit types
-        "feat",
-        "fix",
-        "chore",
-        "docs",
-        "refactor",
-        "test",
-        "ci",
-        "perf",
-        "style",
-        "build",
-        # AI agent magic types
-        "claude",
-        "codex",
-        "copilot",
-        # dependency bot types
-        "dependabot",
-        "renovate",
-    },
-)
+# Derived from the one type registry so the reserved set cannot drift.
+_RESERVED_BRANCH_TYPES = frozenset(bt.name for bt in BUILTIN_BRANCH_TYPES)
 
 # Valid identifier pattern for extra_branch_types entries (after normalization).
 # Must start with a lowercase letter; remaining chars may be lowercase letters,
@@ -277,24 +271,29 @@ class VersionTarget:
 class PinTarget:
     r"""A single doc/CI pin target updated by 'rrt bump'.
 
-    Unlike ``VersionTarget``, ``PinTarget`` is write-only — ``rrt bump``
-    always overwrites it unconditionally rather than reading it first. Use
-    it to keep version pins in documentation and CI configs (e.g.
-    ``@v1.2.3`` or ``rev: v1.2.3``) in sync with every release.
-    ``rrt release check`` does read pin targets, non-destructively: it
-    warns (without failing) when a pin's captured version has drifted from
-    the group's canonical version, so stale pins are visible before they
-    accumulate.
+    Use it to keep version pins in documentation and CI configs (e.g.
+    ``@v1.2.3`` or ``rev: v1.2.3``) in sync with releases. ``policy`` says
+    which releases: ``"final-only"`` leaves the pin untouched on a
+    pre-release or dev bump, ``"all"`` moves it on every bump, and ``None``
+    defers to the global ``pin_policy``.
+    ``rrt release check`` reads pin targets non-destructively: it warns
+    (without failing) when a pinned version has drifted from what the policy
+    expects, so stale pins are visible before they accumulate.
 
     The ``pattern`` must follow the 3-group convention used by
     ``VersionTarget`` custom patterns:
     - Group 1: constant prefix (e.g. ``(Anselmoo/repo-release-tools@v)``)
     - Group 2: bare semver being replaced (e.g. ``(\\d+\\.\\d+\\.\\d+)``)
     - Group 3: constant suffix (e.g. ``()``)
+
+    With an empty group 3, rrt also reads the version suffix that directly
+    follows group 2 (``-rc.1``, ``.dev2``, ``+build.5``), so a pattern that
+    captures only ``X.Y.Z`` still replaces the whole pinned version.
     """
 
     path: Path
     pattern: str
+    policy: str | None = None
 
     def validate(self) -> None:
         """Validate the pin target."""
@@ -306,6 +305,9 @@ class PinTarget:
             raise ValueError(
                 "pin_targets pattern must have exactly 3 capture groups (prefix, version, suffix)",
             )
+        if self.policy is not None and self.policy not in VALID_PIN_POLICIES:
+            allowed = ", ".join(sorted(VALID_PIN_POLICIES))
+            raise ValueError(f"pin_targets policy must be one of {allowed}, got {self.policy!r}")
 
 
 @dataclass(frozen=True)
@@ -448,6 +450,11 @@ class VersionGroup:
     version_source: Path | None = None
     pin_targets: list[PinTarget] = field(default_factory=list)
     changelog_workflow: str = DEFAULT_CHANGELOG_WORKFLOW
+    tag_prefix: str = DEFAULT_TAG_PREFIX
+    changelog_paths: list[str] = field(default_factory=list)
+    prerelease_base: str = DEFAULT_PRERELEASE_BASE
+    # None means "infer the scheme from the primary target".
+    version_scheme: str | None = None
     upstream_package: str | None = None
     upstream_provider: str = "pypi"
     upstream_commit_message: str = "Mirror: {version}"
@@ -545,7 +552,20 @@ VALID_MAP_PROMPTS = frozenset({"self-check", "auto-update"})
 
 @dataclass(frozen=True)
 class MapConfig:
-    """Per-directory purpose-doc generator under [tool.rrt.docs.map]."""
+    """Per-directory purpose-doc generator under [tool.rrt.docs.map].
+
+    Attributes:
+        root: Directory searched for target directories, relative to the repo root.
+        file_name: Name of the purpose file written in each target directory.
+        on_conflict: ``merge``, ``skip`` or ``error``; what to do with an existing file.
+        tree_max_depth: Depth of the generated tree; ``0`` omits the tree entries.
+        prompts: Optional prompt blocks appended to each generated block.
+        purpose: Purpose text per repo-relative directory.
+        include: Glob patterns a target directory must match; empty means all.
+        exclude: Glob patterns that remove a directory from the targets.
+        lock_file: Deprecated and ignored. Still parsed and validated so existing
+            configs load. ``rrt docs map`` warns when the file is still present.
+    """
 
     root: str = "src"
     file_name: str = "README.md"
@@ -576,6 +596,86 @@ class MapConfig:
             )
         if not self.lock_file.strip():
             raise ValueError("docs.map.lock_file must be a non-empty string")
+
+
+DEFAULT_REQUIRED_SECTIONS: tuple[str, ...] = (
+    "Overview",
+    "Examples",
+    "Caveats",
+    "Related docs",
+)
+
+
+@dataclass(frozen=True)
+class DocsSkeletonConfig:
+    """Published-docstring shape contract under [tool.rrt.docs.skeleton].
+
+    Absent config means the skeleton is not enforced at all, so a downstream
+    project never inherits a gate it did not opt into. These defaults are
+    repo-release-tools' own contract, which is why a bare table enables it.
+    """
+
+    root: str = "src"
+    required_sections: tuple[str, ...] = DEFAULT_REQUIRED_SECTIONS
+    opening_section: str = "Overview"
+    closing_sections: tuple[str, ...] = ("Caveats", "Related docs")
+    max_heading_depth: int = 3
+    canonical_docstring: bool = True
+    exempt_slugs: tuple[str, ...] = ()
+    # Register thresholds, calibrated against this repo's own corpus: the
+    # measured per-section distribution runs median 11.8 / p95 20.5, then jumps
+    # to a single 26.0 outlier. 22.0 sits in that gap.
+    max_words_per_sentence: float = 22.0
+    max_em_dashes_per_100_words: float = 3.5
+    min_sentences_for_register: int = 4
+
+    def validate(self) -> None:
+        """Validate section membership, depth, and register thresholds."""
+        if not self.root.strip():
+            raise ValueError("docs.skeleton.root must be a non-empty string")
+        if not self.required_sections:
+            raise ValueError(
+                "docs.skeleton.required_sections must not be empty; omit the "
+                "[tool.rrt.docs.skeleton] table entirely to disable the check",
+            )
+        duplicates = sorted(
+            {s for s in self.required_sections if self.required_sections.count(s) > 1}
+        )
+        if duplicates:
+            raise ValueError(
+                f"docs.skeleton.required_sections contains duplicates: {duplicates}",
+            )
+        if self.opening_section not in self.required_sections:
+            raise ValueError(
+                f"docs.skeleton.opening_section {self.opening_section!r} must be one of "
+                f"required_sections {list(self.required_sections)}",
+            )
+        unknown_closing = [s for s in self.closing_sections if s not in self.required_sections]
+        if unknown_closing:
+            raise ValueError(
+                f"docs.skeleton.closing_sections entries must be in required_sections: "
+                f"{unknown_closing}",
+            )
+        if not 2 <= self.max_heading_depth <= 6:
+            raise ValueError(
+                f"docs.skeleton.max_heading_depth must be between 2 and 6, "
+                f"got {self.max_heading_depth}",
+            )
+        if self.max_words_per_sentence <= 0:
+            raise ValueError(
+                f"docs.skeleton.max_words_per_sentence must be > 0, "
+                f"got {self.max_words_per_sentence}",
+            )
+        if self.max_em_dashes_per_100_words < 0:
+            raise ValueError(
+                f"docs.skeleton.max_em_dashes_per_100_words must be >= 0, "
+                f"got {self.max_em_dashes_per_100_words}",
+            )
+        if self.min_sentences_for_register < 1:
+            raise ValueError(
+                f"docs.skeleton.min_sentences_for_register must be >= 1, "
+                f"got {self.min_sentences_for_register}",
+            )
 
 
 @dataclass(frozen=True)
@@ -615,6 +715,8 @@ class DocsConfig:
     title_overrides: dict[str, str] = field(default_factory=dict)
     # Per-directory purpose-doc generator (rrt docs map)
     map: MapConfig | None = None
+    # Published-docstring shape contract (rrt docs publish / check)
+    skeleton: DocsSkeletonConfig | None = None
 
     def validate(self) -> None:
         """Validate badge_style and badge_variant values."""
@@ -810,6 +912,206 @@ class FolderPolicyConfig:
             seen_rule_names.add(rule.name)
 
 
+VALID_ARCH_ROLES = frozenset({"door", "unit", "foundation"})
+VALID_ARCH_LAYERS_SYNC = frozenset({"importlinter", "none"})
+#: Rank of each role in ``layers``: a lower rank must never sit below a higher one.
+ARCH_ROLE_RANK: dict[str, int] = {"door": 0, "unit": 1, "foundation": 2}
+_ARCH_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class ArchUnit:
+    """One unit under ``[[tool.rrt.architecture.units]]``.
+
+    A unit is either a package (``package``, default ``name``) or a single
+    module (``module``, the file ``<module>.py``), never both.
+    """
+
+    name: str
+    role: str = "unit"
+    package: str | None = None
+    module: str | None = None
+    prefix: str | None = None
+    required_files: tuple[str, ...] = ()
+
+    @property
+    def is_module(self) -> bool:
+        """Return whether this unit is a single module rather than a package."""
+        return self.module is not None
+
+    @property
+    def import_name(self) -> str:
+        """Return the unit's importable name directly under the root package."""
+        if self.module is not None:
+            return self.module
+        return self.package or self.name
+
+    @property
+    def entry_name(self) -> str:
+        """Return the unit's file-system entry name directly under the root."""
+        if self.module is not None:
+            return f"{self.module}.py"
+        return self.import_name
+
+    @property
+    def template_prefix(self) -> str:
+        """Return the ``unit_prefix`` template variable (default: the import name)."""
+        return self.prefix or self.import_name
+
+
+@dataclass(frozen=True)
+class ArchLayerEntry:
+    """One name inside a parsed layer; ``optional`` marks ``(name)``."""
+
+    name: str
+    optional: bool = False
+
+
+@dataclass(frozen=True)
+class ArchLayer:
+    """One parsed layer string in import-linter 2.x grammar.
+
+    ``separator`` is ``"|"`` (independent siblings), ``":"`` (siblings that
+    may import each other), or ``""`` for a single-name layer.
+    """
+
+    entries: tuple[ArchLayerEntry, ...]
+    separator: str = ""
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """Return the layer's names in declaration order."""
+        return tuple(entry.name for entry in self.entries)
+
+    @property
+    def independent(self) -> bool:
+        """Return whether siblings in this layer must not import each other."""
+        return self.separator == "|"
+
+
+def parse_arch_layer(spec: str) -> ArchLayer:
+    """Parse one ``layers`` string (``"a"``, ``"a | b"``, ``"a : b"``, ``"(a)"``)."""
+    text = spec.strip()
+    if not text:
+        raise ValueError("layer must be a non-empty string")
+    has_pipe = "|" in text
+    has_colon = ":" in text
+    if has_pipe and has_colon:
+        raise ValueError(f"layer {spec!r} mixes '|' and ':' separators")
+    separator = "|" if has_pipe else ":" if has_colon else ""
+    parts = text.split(separator) if separator else [text]
+    entries: list[ArchLayerEntry] = []
+    for raw_part in parts:
+        part = raw_part.strip()
+        optional = part.startswith("(") and part.endswith(")")
+        name = part[1:-1].strip() if optional else part
+        if not _ARCH_IDENTIFIER_RE.fullmatch(name):
+            raise ValueError(f"layer {spec!r} has an invalid name {part!r}")
+        entries.append(ArchLayerEntry(name=name, optional=optional))
+    return ArchLayer(entries=tuple(entries), separator=separator)
+
+
+@dataclass(frozen=True)
+class ArchitectureConfig:
+    """Declared architecture skeleton under ``[tool.rrt.architecture]``.
+
+    ``layers`` names *units* (``units[].name``), high to low. Imports and the
+    import-linter sync translate each name to the unit's import name.
+    """
+
+    root: str
+    top_level_files: tuple[str, ...] = ()
+    layers: tuple[str, ...] = ()
+    layers_sync: str = "none"
+    required_files: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    units: tuple[ArchUnit, ...] = ()
+
+    def parsed_layers(self) -> tuple[ArchLayer, ...]:
+        """Return ``layers`` parsed, high to low."""
+        return tuple(parse_arch_layer(spec) for spec in self.layers)
+
+    def unit_named(self, name: str) -> ArchUnit | None:
+        """Return the unit called *name*, or ``None``."""
+        for unit in self.units:
+            if unit.name == name:
+                return unit
+        return None
+
+    def required_files_for(self, unit: ArchUnit) -> tuple[str, ...]:
+        """Return role-default plus unit-specific required files (packages only)."""
+        if unit.is_module:
+            return ()
+        merged: list[str] = []
+        for entry in (*self.required_files.get(unit.role, ()), *unit.required_files):
+            if entry not in merged:
+                merged.append(entry)
+        return tuple(merged)
+
+    def validate(self) -> None:
+        """Validate the declaration; tree-dependent problems are findings, not errors."""
+        prefix = "tool.rrt.architecture"
+        root_path = Path(self.root)
+        if not self.root.strip() or root_path.is_absolute() or ".." in root_path.parts:
+            raise ValueError(f"{prefix}.root must be a relative path inside the repository")
+        if self.layers_sync not in VALID_ARCH_LAYERS_SYNC:
+            allowed = ", ".join(sorted(VALID_ARCH_LAYERS_SYNC))
+            raise ValueError(f"{prefix}.layers_sync must be one of {allowed}")
+        for role in self.required_files:
+            if role not in VALID_ARCH_ROLES:
+                allowed = ", ".join(sorted(VALID_ARCH_ROLES))
+                raise ValueError(
+                    f"{prefix}.required_files has unknown role {role!r}; allowed: {allowed}"
+                )
+
+        seen_names: set[str] = set()
+        seen_entries: set[str] = set()
+        for unit in self.units:
+            label = f"{prefix}.units[{unit.name!r}]"
+            if not _ARCH_IDENTIFIER_RE.fullmatch(unit.name):
+                raise ValueError(f"{label}.name must be an identifier")
+            if unit.name in seen_names:
+                raise ValueError(f"{prefix}.units has duplicate name {unit.name!r}")
+            seen_names.add(unit.name)
+            if unit.package is not None and unit.module is not None:
+                raise ValueError(f"{label} sets both package and module")
+            if not _ARCH_IDENTIFIER_RE.fullmatch(unit.import_name):
+                raise ValueError(f"{label} package/module must be an identifier")
+            if unit.role not in VALID_ARCH_ROLES:
+                allowed = ", ".join(sorted(VALID_ARCH_ROLES))
+                raise ValueError(f"{label}.role must be one of {allowed}")
+            if unit.is_module and unit.required_files:
+                raise ValueError(f"{label}.required_files applies to package units only")
+            if unit.import_name in seen_entries:
+                kind = "module" if unit.is_module else "package"
+                raise ValueError(f"{prefix}.units has duplicate {kind} {unit.import_name!r}")
+            seen_entries.add(unit.import_name)
+
+        try:
+            layers = self.parsed_layers()
+        except ValueError as exc:
+            raise ValueError(f"{prefix}.layers: {exc}") from exc
+        placed: dict[str, int] = {}
+        for index, layer in enumerate(layers):
+            for name in layer.names:
+                if self.unit_named(name) is None:
+                    raise ValueError(f"{prefix}.layers names {name!r}, which is no declared unit")
+                if name in placed:
+                    raise ValueError(f"{prefix}.layers places {name!r} more than once")
+                placed[name] = index
+        roles = {unit.name: unit.role for unit in self.units}
+        for upper_name, upper_index in placed.items():
+            for lower_name, lower_index in placed.items():
+                upper_role, lower_role = roles[upper_name], roles[lower_name]
+                if (
+                    upper_index < lower_index
+                    and ARCH_ROLE_RANK[upper_role] > ARCH_ROLE_RANK[lower_role]
+                ):
+                    raise ValueError(
+                        f"{prefix}.layers places {upper_role} {upper_name!r} above "
+                        f"{lower_role} {lower_name!r}"
+                    )
+
+
 @dataclass(frozen=True)
 class ConsumedArtifact:
     """A single declared-consumed-artifact entry under [[tool.rrt.artifact_protection.consumed]].
@@ -867,6 +1169,67 @@ class ArtifactProtection:
             entry.validate()
 
 
+@dataclass(frozen=True)
+class GitConfig:
+    """Git workflow settings under ``[tool.rrt.git]``.
+
+    ``generated`` lists git glob pathspecs (root-anchored; ``*`` stops at
+    ``/``, ``**`` crosses directories) for files that tooling or hooks
+    regenerate. ``rrt git check-dirty-tree --ignore-generated``,
+    ``rrt git land --restore-generated`` and ``rrt git commits-since
+    --exclude-generated`` all read it. It is unrelated to a version group's
+    ``generated_files`` (lockfiles staged after a bump).
+    """
+
+    generated: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TreeConfig:
+    """Tree-board settings under ``[tool.rrt.tree]``.
+
+    ``gates`` lists git glob pathspecs, anchored at the repository root, for
+    areas outside the architecture root whose new files are exempt from
+    declaration (for example ``tests/**``). It is unrelated to the
+    ``[[tool.rrt.gates]]`` check lines. ``board_strict`` makes the board fail on
+    violations without passing ``--strict``.
+
+    Attributes:
+        gates: Gate glob patterns, de-duplicated in order.
+        board_strict: Whether the board treats violations as failures.
+    """
+
+    gates: tuple[str, ...] = ()
+    board_strict: bool = False
+
+
+@dataclass(frozen=True)
+class GateSpec:
+    """One ``[[tool.rrt.gates]]`` entry run by ``rrt gate run``.
+
+    A string ``run`` executes through ``bash -o pipefail -c``; a list ``run``
+    executes as argv with no shell. ``expect`` is the exit code the line is
+    designed to produce, so a deliberately-red check can pass.
+    """
+
+    name: str
+    run: str | tuple[str, ...]
+    expect: int = 0
+    timeout: float | None = None
+    description: str = ""
+
+    def validate(self) -> None:
+        """Validate one gate entry."""
+        if not self.name.strip():
+            raise ValueError("gate name must be a non-empty string")
+        if not self.run:
+            raise ValueError(f"gate {self.name!r} run must not be empty")
+        if not 0 <= self.expect <= 255:
+            raise ValueError(f"gate {self.name!r} expect must be between 0 and 255")
+        if self.timeout is not None and self.timeout <= 0:
+            raise ValueError(f"gate {self.name!r} timeout must be positive")
+
+
 VALID_PIN_TARGET_MISSING = frozenset({"warn", "error"})
 
 
@@ -886,12 +1249,26 @@ class RrtConfig:
     eol: EolConfig | None = None
     docs: DocsConfig | None = None
     folders: FolderPolicyConfig | None = None
+    architecture: ArchitectureConfig | None = None
     artifact_protection: ArtifactProtection | None = None
+    git: GitConfig = field(default_factory=GitConfig)
+    tree: TreeConfig = field(default_factory=TreeConfig)
+    gates: tuple[GateSpec, ...] = ()
     artifact_targets: list[ArtifactTarget] = field(default_factory=list)
     field_targets: list[FieldTarget] = field(default_factory=list)
     pin_target_missing: str = "error"
+    pin_policy: str = DEFAULT_PIN_POLICY
     extra_commit_types: tuple[str, ...] = ()
     extra_section_map: dict[str, str] = field(default_factory=dict)
+    types: TypeRegistry = field(default_factory=TypeRegistry)
+
+    def resolve_pin_policy(self, pin: PinTarget) -> str:
+        """Return *pin*'s own policy, or the global ``pin_policy`` when it has none."""
+        return pin.policy or self.pin_policy
+
+    def resolve_pin(self, pin: PinTarget) -> PinTarget:
+        """Return *pin* with its effective policy (:meth:`resolve_pin_policy`) filled in."""
+        return replace(pin, policy=self.resolve_pin_policy(pin))
 
     def resolve_group(self, name: str | None = None) -> VersionGroup:
         """Resolve a version group by name or default selection rules."""
@@ -925,6 +1302,16 @@ class RrtConfig:
         return self.resolve_group().changelog_file
 
     @property
+    def tag_prefix(self) -> str:
+        """Backward-compatible access to the default group's tag prefix."""
+        return self.resolve_group().tag_prefix
+
+    @property
+    def changelog_paths(self) -> list[str]:
+        """Backward-compatible access to the default group's changelog pathspecs."""
+        return self.resolve_group().changelog_paths
+
+    @property
     def lock_command(self) -> list[str]:
         """Backward-compatible access to the default group's lock command."""
         return self.resolve_group().lock_command
@@ -948,6 +1335,16 @@ class RrtConfig:
     def changelog_workflow(self) -> str:
         """Backward-compatible access to the default group's changelog workflow."""
         return self.resolve_group().changelog_workflow
+
+    @property
+    def prerelease_base(self) -> str:
+        """Backward-compatible access to the default group's pre-release base."""
+        return self.resolve_group().prerelease_base
+
+    @property
+    def version_scheme(self) -> str | None:
+        """Backward-compatible access to the default group's version scheme (None = inferred)."""
+        return self.resolve_group().version_scheme
 
 
 class MissingRrtConfigError(ValueError):

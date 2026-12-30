@@ -132,12 +132,18 @@ Restart Claude Desktop after editing.
 | `rrt_health` | locks, inspection | `.rrt/health.lock.toml` |
 | `rrt_drift` | locks, inspection | `.rrt/drift.lock.toml` |
 | `rrt_tree` | locks, inspection | `.rrt/tree.lock.toml` |
+| `rrt_tree_board` | tree, inspection | Files the branch adds, removes or renames, each with its gate, reason and the fix for a failing one; `strict` and `staged` as on `rrt tree board` |
 | `rrt_artifacts` | locks, inspection | `.rrt/artifacts.lock.toml` |
 | `rrt_version` | versioning | Current version per group |
 | `rrt_bump` | versioning | Bump version (destructive when dry_run=False) |
 | `rrt_validate_branch` | validation | Conventional branch naming |
 | `rrt_validate_commit` | validation | Conventional commit subject |
 | `rrt_changelog` | changelog | Unreleased entries or full content |
+| `rrt_git_dirty_tree` | git, inspection | Dirty paths, each marked `generated` per `[tool.rrt.git].generated` |
+| `rrt_git_commits_since` | git, inspection | Commits since a ref with `exclude` pathspecs left out |
+| `rrt_git_land` | git, branching | Fast-forward, remove worktree, delete branch in one call (dry_run=True by default) |
+| `rrt_git_catch_up` | git, branching | Merge the default branch into this branch and regenerate rrt-owned files in the merge commit; destructive when dry_run=False, refuses conflicts rrt cannot resolve (dry_run=True by default) |
+| `rrt_gate_run` | ci, checks | Gate lines judged against expected exits (dry_run=True by default) |
 | `rrt_health_dashboard` | ui, dashboard | Metric row, health Ring, per-lock BarChart, check Cards, detail table (app tool) |
 | `rrt_version_overview` | ui, dashboard, versioning | Version target map with Metric header (app tool) |
 | `rrt_doctor_dashboard` | ui, dashboard, inspection | Pass-rate Ring, per-check Metrics, status Cards, detail table (app tool) |

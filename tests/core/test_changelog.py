@@ -5,7 +5,10 @@ from __future__ import annotations
 import pytest
 
 from repo_release_tools.changelog import (
+    ChangelogFormat,
     append_to_unreleased,
+    build_changelog_section,
+    count_section_entries,
     get_unreleased_entries,
     has_unreleased_section,
     insert_generated_section,
@@ -317,7 +320,6 @@ def test_insert_generated_section_after_empty_unreleased_with_title() -> None:
 # ---------------------------------------------------------------------------
 
 from repo_release_tools.changelog import (  # noqa: E402
-    ChangelogFormat,
     detect_changelog_format,
 )
 
@@ -496,8 +498,6 @@ def test_append_to_unreleased_rst_no_brackets_in_heading() -> None:
 # ---------------------------------------------------------------------------
 # build_changelog_section – RST
 # ---------------------------------------------------------------------------
-
-from repo_release_tools.changelog import build_changelog_section  # noqa: E402
 
 
 def test_build_changelog_section_rst_heading_format() -> None:
@@ -688,24 +688,76 @@ def test_build_changelog_section_skips_maintenance_when_disabled() -> None:
     assert "### Maintenance" not in rendered
 
 
-def test_build_changelog_section_skips_unmapped_type_via_section_map(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from repo_release_tools import changelog as changelog_module
+def test_build_changelog_section_skips_type_without_section() -> None:
+    from repo_release_tools.changelog import build_changelog_section
+    from repo_release_tools.conventions import build_registry
 
-    original = dict(changelog_module.SECTION_MAP)
-    monkeypatch.setitem(changelog_module.SECTION_MAP, "feat", None)
-    try:
-        rendered = changelog_module.build_changelog_section(
-            "1.2.3",
-            ["feat: brand new feature"],
-            include_maintenance=True,
-        )
-    finally:
-        changelog_module.SECTION_MAP.clear()
-        changelog_module.SECTION_MAP.update(original)
+    registry = build_registry(commit_types=[{"name": "feat", "changelog_section": False}])
+    rendered = build_changelog_section(
+        "1.2.3",
+        ["feat: brand new feature"],
+        include_maintenance=True,
+        registry=registry,
+    )
 
     assert "brand new feature" not in rendered
+
+
+def test_build_changelog_section_renders_custom_types_and_sections() -> None:
+    from repo_release_tools.changelog import build_changelog_section
+    from repo_release_tools.conventions import build_registry
+
+    registry = build_registry(
+        extra_commit_types=("security",),
+        extra_section_map={"security": "Security"},
+        commit_types=[{"name": "ux", "description": "UX polish", "changelog_section": "UX"}],
+    )
+    rendered = build_changelog_section(
+        "1.2.3",
+        ["security: patch hole", "ux(cli): nicer table", "feat: thing", "chore: tidy"],
+        include_maintenance=True,
+        registry=registry,
+    )
+
+    headings = [line for line in rendered.splitlines() if line.startswith("### ")]
+    assert headings == ["### Added", "### Security", "### UX", "### Maintenance"]
+    assert "- patch hole" in rendered
+    assert "- **cli**: nicer table" in rendered
+
+
+def test_append_to_unreleased_uses_registry_section() -> None:
+    from repo_release_tools.changelog import append_to_unreleased
+    from repo_release_tools.conventions import build_registry
+
+    registry = build_registry(
+        extra_commit_types=("security",), extra_section_map={"security": "Security"}
+    )
+    content = "# Changelog\n\n## [Unreleased]\n"
+    assert append_to_unreleased(content, "security: patch hole") == content
+    updated = append_to_unreleased(content, "security: patch hole", registry=registry)
+    assert "### Security\n- patch hole" in updated
+
+
+def test_append_to_unreleased_matches_sub_header_as_whole_line() -> None:
+    from repo_release_tools.changelog import append_to_unreleased
+    from repo_release_tools.conventions import build_registry
+
+    registry = build_registry(extra_commit_types=("sec",), extra_section_map={"sec": "Sec"})
+    content = "# Changelog\n\n## [Unreleased]\n\n### Security\n- old entry\n"
+    updated = append_to_unreleased(content, "sec: new entry", registry=registry)
+    assert "### Security\n- old entry\n" in updated
+    assert "### Sec\n- new entry" in updated
+
+
+def test_parse_conventional_commit_strict_requires_one_space_after_colon() -> None:
+    from repo_release_tools.changelog import parse_conventional_commit
+
+    assert parse_conventional_commit("feat:missing space") is not None
+    assert parse_conventional_commit("feat:missing space", strict=True) is None
+    assert parse_conventional_commit("feat : x", strict=True) is None
+    assert parse_conventional_commit("feat:  x", strict=True) is None
+    parsed = parse_conventional_commit("feat(cli)!: add thing", strict=True)
+    assert parsed is not None and parsed.breaking and parsed.scope == "cli"
 
 
 def test_append_to_unreleased_no_title_uses_separator_before_existing_content() -> None:
@@ -715,19 +767,13 @@ def test_append_to_unreleased_no_title_uses_separator_before_existing_content() 
     assert "patch edge case" in result
 
 
-def test_append_to_unreleased_returns_unchanged_when_section_mapping_missing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from repo_release_tools import changelog as changelog_module
+def test_append_to_unreleased_returns_unchanged_when_section_mapping_missing() -> None:
+    from repo_release_tools.changelog import append_to_unreleased
+    from repo_release_tools.conventions import build_registry
 
-    original = dict(changelog_module.SECTION_MAP)
-    monkeypatch.setitem(changelog_module.SECTION_MAP, "feat", None)
-    try:
-        content = "# Changelog\n"
-        result = changelog_module.append_to_unreleased(content, "feat: x")
-    finally:
-        changelog_module.SECTION_MAP.clear()
-        changelog_module.SECTION_MAP.update(original)
+    registry = build_registry(commit_types=[{"name": "feat", "changelog_section": False}])
+    content = "# Changelog\n"
+    result = append_to_unreleased(content, "feat: x", registry=registry)
 
     assert result == content
 
@@ -967,3 +1013,11 @@ def test_clear_unreleased_section_rst_no_following_section() -> None:
     cleared = clear_unreleased_section(content, ChangelogFormat.RST)
     assert "stale" not in cleared
     assert "Unreleased\n----------" in cleared
+
+
+@pytest.mark.parametrize("fmt", list(ChangelogFormat))
+@pytest.mark.parametrize("count", [0, 1, 7])
+def test_count_section_entries_counts_written_entries(fmt: ChangelogFormat, count: int) -> None:
+    subjects = [f"feat(x): item {i} - with a dash" for i in range(count)] + ["chore: tidy", "wip"]
+    section = build_changelog_section("1.0.0", subjects, include_maintenance=False, fmt=fmt)
+    assert count_section_entries(section) == count

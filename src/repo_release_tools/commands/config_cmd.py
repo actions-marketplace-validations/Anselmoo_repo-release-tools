@@ -24,6 +24,10 @@ The default view renders a tree-style summary with:
 - per-group details for:
   - `release_branch`
   - `changelog`
+  - `prerelease_base`, the core a pre-release channel targets from a final
+    version (`patch`, `minor`, `major` or `auto`)
+  - `version_scheme`, the grammar the version follows (`semver`, `pep440` or
+    `calver`), or the primary target it is inferred from when unset
   - `lock_command`, when configured
   - `generated_files`, when configured
   - `version_targets`
@@ -77,6 +81,12 @@ rrt config --schema > rrt-config.schema.json
 - Paths in the tree are shown relative to the current repository root.
 - The resolved output reflects discovery and auto-detection, not just the
   contents of one file.
+
+## Related docs
+
+- [Generated CLI reference](/repo-release-tools/commands/rrt-cli/) — full command surface
+- [Repo health commands](/repo-release-tools/commands/repo-health/) — doctor, config, env, drift, and related checks
+- [rrt doctor](/repo-release-tools/commands/doctor/) — broader health checks built on this resolved config
 """
 
 from __future__ import annotations
@@ -94,6 +104,7 @@ from repo_release_tools.commands._cli_shared import add_dry_run_flag
 from repo_release_tools.commands._common import describe_config_load_error
 from repo_release_tools.commands._registry import CommandCategory, CommandGroup, register_command
 from repo_release_tools.config.reference import render_reference_toml
+from repo_release_tools.conventions import BranchType, CommitType
 from repo_release_tools.ui import (
     GLYPHS,
     DryRunPrinter,
@@ -112,12 +123,21 @@ RRT_CONFIG_SCHEMA = "rrt-config.schema.json"
 CONFIG_REFERENCE_PATH = Path("docs/rrt-config-reference.toml")
 
 
+def _describe_version_scheme(group: cfg.VersionGroup, root: Path) -> str:
+    """Return the group's configured version scheme, or where it is inferred from."""
+    if group.version_scheme is not None:
+        return group.version_scheme
+    return f"inferred from {group.primary_target().path.relative_to(root)}"
+
+
 def _render_group_details(group: cfg.VersionGroup, root: Path) -> list[str]:
     """Render the text lines for a version-group detail block."""
     g = GLYPHS
     details: list[str] = [
         f"  {g.bullet.dot} release_branch: {group.release_branch}",
         f"  {g.bullet.dot} changelog: {group.changelog_file.relative_to(root)}",
+        f"  {g.bullet.dot} prerelease_base: {group.prerelease_base}",
+        f"  {g.bullet.dot} version_scheme: {_describe_version_scheme(group, root)}",
     ]
     if group.lock_command:
         details.append(f"  {g.bullet.dot} lock_command: {' '.join(group.lock_command)}")
@@ -206,6 +226,13 @@ def _cmd_validate(root: Path) -> int:
             p.ok("folders config: valid")
         except ValueError as exc:
             errors.append(f"folders config: {exc}")
+
+    if conf.architecture is not None:
+        try:
+            conf.architecture.validate()
+            p.ok("architecture config: valid")
+        except ValueError as exc:
+            errors.append(f"architecture config: {exc}")
 
     if errors:
         p.blank_line()
@@ -317,6 +344,24 @@ class Options:
         )
 
 
+def _render_commit_type(ct: CommitType) -> str:
+    """Render one commit type line for the config tree."""
+    section = ct.changelog_section or "not in changelog"
+    required = "required" if ct.changelog_required else "optional"
+    detail = f"section: {section}, changelog: {required}, bump: {ct.bump}"
+    label = f"{ct.name} — {ct.description}" if ct.description else ct.name
+    return f"  {label}  [{detail}]"
+
+
+def _render_branch_type(bt: BranchType) -> str:
+    """Render one branch type line for the config tree."""
+    allowed = ", ".join(bt.commit_types) if bt.commit_types else "any"
+    required = "required" if bt.changelog_required else "optional"
+    detail = f"commit types: {allowed}, slug: {bt.slug}, changelog: {required}"
+    label = f"{bt.name} — {bt.description}" if bt.description else bt.name
+    return f"  {label}  [{detail}]"
+
+
 def cmd_config(args: argparse.Namespace) -> int:
     """Print the resolved rrt config as a tree."""
     opts = Options.from_args(args)
@@ -385,6 +430,15 @@ def cmd_config(args: argparse.Namespace) -> int:
         for detail_line in _render_group_details(group, root):
             p.line(detail_line)
         p.blank_line()
+
+    p.section("Commit types")
+    for commit_type in conf.types.commit_types:
+        p.line(_render_commit_type(commit_type))
+    p.blank_line()
+    p.section("Branch types")
+    for branch_type in conf.types.branch_types:
+        p.line(_render_branch_type(branch_type))
+    p.blank_line()
     return 0
 
 

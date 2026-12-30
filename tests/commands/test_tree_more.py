@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from repo_release_tools.commands.tree import (
+    TreeEntry,
     _inject_rendered_tree,
     _render_ascii_tree,
     _render_markdown_tree,
@@ -13,12 +14,12 @@ from repo_release_tools.commands.tree import (
     cmd_tree,
     register,
 )
-from repo_release_tools.state import build_tree_lock, tree_lock_path, write_lock
+from repo_release_tools.state import tree_lock_path, write_lock
 from repo_release_tools.ui import DryRunPrinter
 
 
 def test_renderers_simple() -> None:
-    entries = [("a.txt", False, None), ("bdir", True, [("c.txt", False, None)])]
+    entries: list[TreeEntry] = [("a.txt", False, None), ("bdir", True, [("c.txt", False, None)])]
     ascii_out = _render_ascii_tree(entries)
     assert "a.txt" in ascii_out and "c.txt" in ascii_out and "bdir/" in ascii_out
 
@@ -60,7 +61,7 @@ def test_cmd_tree_manifest_diff(tmp_path: Path, capsys: pytest.CaptureFixture[st
     (manifest_dir / "tree.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     # create a stale tree lock so cmd_tree will detect drift
-    write_lock(tree_lock_path(root), build_tree_lock({"entry_count": 1, "tree_hash": "sha256:old"}))
+    write_lock(tree_lock_path(root), {"snapshot": {"entry_count": 1, "tree_hash": "sha256:old"}})
 
     args = argparse.Namespace(
         root=str(root),

@@ -10,9 +10,13 @@ from glob import has_magic
 from pathlib import Path
 from typing import cast
 
+from repo_release_tools.conventions import TypeRegistry, build_registry
+
+from .arch_config import _load_architecture_config
 from .artifact_protection import _load_artifact_protection
 from .docs_config import _VALID_LANGUAGES, _load_docs_config, _load_eol_config
 from .folders_config import _load_folders_config
+from .git_config import _load_gates, _load_git_config, _load_tree_config
 from .model import (
     _AUTO,
     _BRANCH_TYPE_IDENTIFIER_RE,
@@ -26,7 +30,10 @@ from .model import (
     DEFAULT_CHANGELOG_WORKFLOW,
     DEFAULT_INIT_CONFIG,
     DEFAULT_LOCK_COMMAND,
+    DEFAULT_PIN_POLICY,
+    DEFAULT_PRERELEASE_BASE,
     DEFAULT_RELEASE_BRANCH,
+    DEFAULT_TAG_PREFIX,
     GENERIC_TOOL_RRT_EXAMPLE,
     GO_TOOL_RRT_EXAMPLE,
     NODE_TOOL_RRT_EXAMPLE,
@@ -34,14 +41,22 @@ from .model import (
     RUST_TOOL_RRT_EXAMPLE,
     VALID_CHANGELOG_WORKFLOWS,
     VALID_CI_FORMATS,
+    VALID_PIN_POLICIES,
     VALID_PIN_TARGET_MISSING,
+    VALID_PRERELEASE_BASES,
     VALID_TARGET_KINDS,
     VALID_UPSTREAM_PROVIDERS,
+    VALID_VERSION_SCHEMES,
+    ArchitectureConfig,
+    ArchLayer,
+    ArchLayerEntry,
+    ArchUnit,
     ArtifactProtection,
     ArtifactTarget,
     CommandGroupEntry,
     ConsumedArtifact,
     DocsConfig,
+    DocsSkeletonConfig,
     EolConfig,
     EolOverride,
     FieldTarget,
@@ -51,7 +66,9 @@ from .model import (
     FolderRule,
     FolderScaffoldFile,
     FolderTemplate,
+    GateSpec,
     GeneratedAsset,
+    GitConfig,
     MapConfig,
     MissingRrtConfigError,
     PinTarget,
@@ -59,6 +76,7 @@ from .model import (
     RrtConfig,
     SharedBlock,
     TopicPageEntry,
+    TreeConfig,
     VersionGroup,
     VersionTarget,
     find_changelog_file,
@@ -108,6 +126,61 @@ def load_extra_branch_types(cwd: Path) -> tuple[str, ...]:
         raise ValueError(f"Failed to load extra_branch_types configuration: {exc}") from exc
 
 
+def load_release_branch_templates(cwd: Path) -> tuple[str, ...]:
+    """Load the ``release_branch`` templates of every version group in *cwd*.
+
+    Returns the default template when no config file exists or when the config
+    does not contain an ``[tool.rrt]`` section.  Raises ``ValueError`` for any
+    other configuration error, like :func:`load_extra_branch_types`.
+    """
+    try:
+        cfg = load_config(cwd)
+    except FileNotFoundError:
+        return (DEFAULT_RELEASE_BRANCH,)
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return (DEFAULT_RELEASE_BRANCH,)
+        raise ValueError(f"Failed to load release_branch configuration: {exc}") from exc
+    return tuple(dict.fromkeys(group.release_branch for group in cfg.version_groups))
+
+
+def load_extra_commit_types(cwd: Path) -> tuple[str, ...]:
+    """Load extra_commit_types from the rrt config in *cwd*, if available.
+
+    Returns an empty tuple when no config file exists or when the config does not
+    contain an ``[tool.rrt]`` section.  Raises ``ValueError`` for any other
+    configuration error (e.g. TOML parse errors or invalid ``extra_commit_types``
+    values) so that misconfiguration is visible rather than silently ignored.
+    """
+    try:
+        cfg = load_config(cwd)
+        return cfg.extra_commit_types
+    except FileNotFoundError:
+        return ()
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return ()
+        raise ValueError(f"Failed to load extra_commit_types configuration: {exc}") from exc
+
+
+def load_type_registry(cwd: Path) -> TypeRegistry:
+    """Load the resolved commit and branch types for the repository in *cwd*.
+
+    Returns the built-in registry when no config file exists or when the
+    config has no ``[tool.rrt]`` section. Raises ``ValueError`` for any other
+    configuration error, so a broken type definition is never silently
+    replaced by the defaults.
+    """
+    try:
+        return load_config(cwd).types
+    except FileNotFoundError:
+        return TypeRegistry()
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return TypeRegistry()
+        raise ValueError(f"Failed to load commit/branch type configuration: {exc}") from exc
+
+
 def load_primary_remote(cwd: Path) -> str:
     """Load primary_remote from the rrt config in *cwd*, if available.
 
@@ -125,6 +198,39 @@ def load_primary_remote(cwd: Path) -> str:
         if is_missing_tool_rrt_error(exc):
             return "origin"
         raise ValueError(f"Failed to load primary_remote configuration: {exc}") from exc
+
+
+def load_git_config(cwd: Path) -> GitConfig:
+    """Load ``[tool.rrt.git]`` from the rrt config in *cwd*, if available.
+
+    Returns an empty :class:`GitConfig` when no config file exists or when the
+    config has no ``[tool.rrt]`` section. Any other configuration error raises
+    ``ValueError`` so misconfiguration stays visible.
+    """
+    try:
+        return load_config(cwd).git
+    except FileNotFoundError:
+        return GitConfig()
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return GitConfig()
+        raise ValueError(f"Failed to load [tool.rrt.git] configuration: {exc}") from exc
+
+
+def load_gates(cwd: Path) -> tuple[GateSpec, ...]:
+    """Load ``[[tool.rrt.gates]]`` from the rrt config in *cwd*, if available.
+
+    Returns ``()`` when no config file or ``[tool.rrt]`` section exists. Any
+    other configuration error raises ``ValueError``.
+    """
+    try:
+        return load_config(cwd).gates
+    except FileNotFoundError:
+        return ()
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return ()
+        raise ValueError(f"Failed to load [[tool.rrt.gates]] configuration: {exc}") from exc
 
 
 def ignore_dir_names() -> frozenset[str]:
@@ -521,6 +627,8 @@ def _render_recommended_rrt_dict(root: Path, group: VersionGroup) -> dict[str, o
         result["generated_files"] = generated_files
     if len(group.version_targets) > 1:
         result["version_source"] = str(group.primary_target().path.relative_to(root))
+    if group.version_scheme is not None:
+        result["version_scheme"] = group.version_scheme
 
     targets: list[dict[str, object]] = []
     for target in group.version_targets:
@@ -567,6 +675,8 @@ def _render_recommended_rrt_toml(
         lines.append(
             f"version_source = {_toml_basic_string(str(group.primary_target().path.relative_to(root)))}",
         )
+    if group.version_scheme is not None:
+        lines.append(f"version_scheme = {_toml_basic_string(group.version_scheme)}")
 
     for target in group.version_targets:
         lines.extend(["", f"[[{prefix}.version_targets]]"])
@@ -684,11 +794,18 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
             seen_extra.add(normalized)
             extra_branch_types_list.append(normalized)
     extra_branch_types = tuple(extra_branch_types_list)
+    extra_commit_types = _load_extra_commit_types(raw.get("extra_commit_types", []))
+    extra_section_map = _load_extra_section_map(raw.get("extra_section_map", {}))
 
     group_defaults: dict[str, object] = {
         "release_branch": raw.get("release_branch", DEFAULT_RELEASE_BRANCH),
         "changelog_file": raw.get("changelog_file", DEFAULT_CHANGELOG),
         "changelog_workflow": raw.get("changelog_workflow", DEFAULT_CHANGELOG_WORKFLOW),
+        "tag_prefix": raw.get("tag_prefix", DEFAULT_TAG_PREFIX),
+        "prerelease_base": _validate_prerelease_base(
+            raw.get("prerelease_base", DEFAULT_PRERELEASE_BASE)
+        ),
+        "version_scheme": _validate_version_scheme(raw.get("version_scheme")),
         "lock_command": raw.get("lock_command", _default_lock_command(config_file)),
         "generated_files": raw.get("generated_files", _default_generated_files(config_file)),
         "generated_assets": raw.get("generated_assets", []),
@@ -748,13 +865,25 @@ def load_config_from_path(root: Path, config_file: Path) -> RrtConfig:
         eol=_load_eol_config(raw.get("eol")),
         docs=_load_docs_config(raw.get("docs"), root=root),
         folders=_load_folders_config(raw.get("folders")),
+        architecture=_load_architecture_config(raw.get("architecture")),
         artifact_protection=_load_artifact_protection(raw.get("artifact_protection")),
+        git=_load_git_config(raw.get("git")),
+        tree=_load_tree_config(raw.get("tree")),
+        gates=_load_gates(raw.get("gates")),
         artifact_targets=_load_artifact_targets(raw.get("artifact_targets", [])),
         field_targets=_load_field_targets(raw.get("field_targets", [])),
         pin_target_missing=_load_pin_target_missing(raw.get("pin_target_missing")),
+        pin_policy=_load_pin_policy(raw.get("pin_policy")),
         primary_remote=_load_primary_remote(raw.get("primary_remote")),
-        extra_commit_types=_load_extra_commit_types(raw.get("extra_commit_types", [])),
-        extra_section_map=_load_extra_section_map(raw.get("extra_section_map", {})),
+        extra_commit_types=extra_commit_types,
+        extra_section_map=extra_section_map,
+        types=build_registry(
+            extra_commit_types=extra_commit_types,
+            extra_branch_types=extra_branch_types,
+            extra_section_map=extra_section_map,
+            commit_types=raw.get("commit_types"),
+            branch_types=raw.get("branch_types"),
+        ),
     )
 
 
@@ -1036,6 +1165,18 @@ def _load_pin_target_missing(value: object) -> str:
     return value
 
 
+def _load_pin_policy(value: object) -> str:
+    """Parse and validate the global ``pin_policy`` setting (issue #271 decision D-6)."""
+    if value is None:
+        return DEFAULT_PIN_POLICY
+    if not isinstance(value, str):
+        raise ValueError("pin_policy must be a string")
+    if value not in VALID_PIN_POLICIES:
+        allowed = ", ".join(sorted(VALID_PIN_POLICIES))
+        raise ValueError(f"pin_policy must be one of {allowed}, got {value!r}")
+    return value
+
+
 def _load_primary_remote(value: object) -> str:
     """Parse and validate the primary_remote setting."""
     if value is None:
@@ -1109,6 +1250,7 @@ def _opt_str_field(key: str, message: str) -> FieldSpec:
 _PIN_TARGET_FIELDS = [
     _str_field("path", "Each pin_targets entry must have a non-empty 'path' string"),
     _str_field("pattern", "Each pin_targets entry must have a non-empty 'pattern' string"),
+    _opt_str_field("policy", "pin_targets policy must be a string"),
 ]
 
 
@@ -1131,6 +1273,7 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
         fields = _walk_fields(typed_item, _PIN_TARGET_FIELDS)
         raw_path = cast("str", fields["path"])
         raw_pattern = cast("str", fields["pattern"])
+        policy = cast("str | None", fields["policy"])
 
         # Reject absolute paths early — pin targets must be repository-local
         # relative paths so downstream code can safely call ``relative_to(root)``.
@@ -1155,7 +1298,7 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
                     raise ValueError(
                         f"pin_targets path glob {raw_path!r} resolved to {matched_resolved} which is outside repository root {root_resolved}",
                     )
-                pin = PinTarget(path=matched_resolved, pattern=raw_pattern)
+                pin = PinTarget(path=matched_resolved, pattern=raw_pattern, policy=policy)
                 pin.validate()
                 pins.append(pin)
             continue
@@ -1169,7 +1312,7 @@ def _load_pin_targets(root: Path, raw_pins: object) -> list[PinTarget]:
             raise ValueError(
                 f"pin_targets path {raw_path!r} resolves to {candidate_resolved} which is outside repository root {root_resolved}",
             )
-        pin = PinTarget(path=candidate_resolved, pattern=raw_pattern)
+        pin = PinTarget(path=candidate_resolved, pattern=raw_pattern, policy=policy)
         pin.validate()
         pins.append(pin)
     return pins
@@ -1344,6 +1487,37 @@ _VERSION_TARGET_FIELDS = [
 ]
 
 
+def _validate_prerelease_base(value: object) -> str:
+    """Return *value* when it is a valid ``prerelease_base`` (decision D-1), else raise.
+
+    Shared by the global ``[tool.rrt]`` default and every version group, so an
+    invalid global value is reported even when each group overrides it.
+    """
+    if not isinstance(value, str):
+        raise ValueError("prerelease_base must be a string")
+    if value not in VALID_PRERELEASE_BASES:
+        allowed = ", ".join(sorted(VALID_PRERELEASE_BASES))
+        raise ValueError(f"prerelease_base must be one of {allowed}, got {value!r}")
+    return value
+
+
+def _validate_version_scheme(value: object) -> str | None:
+    """Return *value* when it is a valid ``version_scheme`` (or unset), else raise.
+
+    ``None`` means the key is unset and the scheme is inferred from the group's
+    primary target. Shared by the global ``[tool.rrt]`` value and every version
+    group, so an invalid global value is reported even when each group overrides it.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError("version_scheme must be a string")
+    if value not in VALID_VERSION_SCHEMES:
+        allowed = ", ".join(sorted(VALID_VERSION_SCHEMES))
+        raise ValueError(f"version_scheme must be one of {allowed}, got {value!r}")
+    return value
+
+
 def _load_version_group(
     root: Path,
     *,
@@ -1396,14 +1570,36 @@ def _load_version_group(
                 default=defaults["changelog_workflow"],
                 error="changelog_workflow must be a string",
             ),
+            FieldSpec(
+                "tag_prefix",
+                str,
+                default=defaults["tag_prefix"],
+                error="tag_prefix must be a string",
+            ),
+            FieldSpec(
+                "prerelease_base",
+                str,
+                default=defaults["prerelease_base"],
+                error="prerelease_base must be a string",
+            ),
+            FieldSpec(
+                "version_scheme",
+                str,
+                default=defaults["version_scheme"],
+                error="version_scheme must be a string",
+                allow_none_default=True,
+            ),
         ],
     )
     release_branch = cast("str", simple_fields["release_branch"])
     changelog_value = cast("str", simple_fields["changelog_file"])
     changelog_workflow = cast("str", simple_fields["changelog_workflow"])
+    tag_prefix = cast("str", simple_fields["tag_prefix"])
     if changelog_workflow not in VALID_CHANGELOG_WORKFLOWS:
         allowed = ", ".join(sorted(VALID_CHANGELOG_WORKFLOWS))
         raise ValueError(f"changelog_workflow must be one of {allowed}, got {changelog_workflow!r}")
+    prerelease_base = _validate_prerelease_base(simple_fields["prerelease_base"])
+    version_scheme = _validate_version_scheme(simple_fields["version_scheme"])
 
     lock_command_raw = raw_group.get("lock_command", defaults["lock_command"])
     auto_gen: list[str] = []
@@ -1428,6 +1624,13 @@ def _load_version_group(
         raise ValueError("generated_files must be a list of strings")
     else:
         generated_files = cast("list[str]", generated_files_raw)
+
+    changelog_paths_raw = raw_group.get("changelog_paths", [])
+    if not isinstance(changelog_paths_raw, list) or not all(
+        isinstance(item, str) for item in changelog_paths_raw
+    ):
+        raise ValueError("changelog_paths must be a list of strings")
+    changelog_paths = cast("list[str]", changelog_paths_raw)
 
     generated_assets_raw = raw_group.get("generated_assets", defaults["generated_assets"])
     generated_assets = _load_generated_assets(root, generated_assets_raw)
@@ -1477,6 +1680,10 @@ def _load_version_group(
         version_source=version_source,
         pin_targets=_load_pin_targets(root, raw_group.get("pin_targets", [])),
         changelog_workflow=changelog_workflow,
+        tag_prefix=tag_prefix,
+        changelog_paths=changelog_paths,
+        prerelease_base=prerelease_base,
+        version_scheme=version_scheme,
         upstream_package=upstream_package,
         upstream_provider=upstream_provider,
         upstream_commit_message=upstream_commit_message,
@@ -1491,7 +1698,9 @@ __all__ = [
     "DEFAULT_CHANGELOG_WORKFLOW",
     "DEFAULT_INIT_CONFIG",
     "DEFAULT_LOCK_COMMAND",
+    "DEFAULT_PRERELEASE_BASE",
     "DEFAULT_RELEASE_BRANCH",
+    "DEFAULT_TAG_PREFIX",
     "GENERIC_TOOL_RRT_EXAMPLE",
     "GO_TOOL_RRT_EXAMPLE",
     "NODE_TOOL_RRT_EXAMPLE",
@@ -1499,12 +1708,19 @@ __all__ = [
     "RUST_TOOL_RRT_EXAMPLE",
     "VALID_CHANGELOG_WORKFLOWS",
     "VALID_CI_FORMATS",
+    "VALID_PRERELEASE_BASES",
+    "VALID_VERSION_SCHEMES",
     "VALID_TARGET_KINDS",
     "VALID_UPSTREAM_PROVIDERS",
     "_VALID_LANGUAGES",
+    "ArchitectureConfig",
+    "ArchLayer",
+    "ArchLayerEntry",
+    "ArchUnit",
     "ArtifactProtection",
     "ConsumedArtifact",
     "DocsConfig",
+    "DocsSkeletonConfig",
     "EolConfig",
     "CommandGroupEntry",
     "EolOverride",
@@ -1513,13 +1729,16 @@ __all__ = [
     "FolderRule",
     "FolderScaffoldFile",
     "FolderTemplate",
+    "GateSpec",
     "GeneratedAsset",
+    "GitConfig",
     "MapConfig",
     "MissingRrtConfigError",
     "PinTarget",
     "RrtConfig",
     "SharedBlock",
     "TopicPageEntry",
+    "TreeConfig",
     "VersionGroup",
     "VersionTarget",
     "_autodetect_version_targets",
@@ -1547,6 +1766,11 @@ __all__ = [
     "load_config",
     "load_config_from_path",
     "load_extra_branch_types",
+    "load_release_branch_templates",
+    "load_extra_commit_types",
+    "load_type_registry",
+    "load_gates",
+    "load_git_config",
     "load_or_autodetect_config",
     "load_primary_remote",
     "recommend_init_config",

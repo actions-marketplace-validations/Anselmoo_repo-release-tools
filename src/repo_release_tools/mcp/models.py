@@ -126,9 +126,63 @@ Result of `rrt_folder_check`: one `FolderViolationEntry` per policy violation, g
 a `FolderTargetEntry` per matched target path, aggregated into `FolderCheckResponse` with
 an overall `ok` flag and `violation_count`.
 
+### `ArchFindingEntry` / `ArchTemplateEntry` / `ArchCheckResponse`
+Result of `rrt_arch_check`: one `ArchFindingEntry` per finding or stale baseline entry,
+each with a `new`, `baselined` or `stale` status. `ArchTemplateEntry` holds the optional
+template self-test. `ArchCheckResponse` carries the counts, `ok` and the CLI `exit_code`.
+
 ### `DocsCheckResponse`
 Result of `rrt_docs_check`: whether `.rrt/docs.lock.toml` is current against source-owned
-docs, with a `messages` list describing any drift found.
+docs, with a `messages` list describing any drift found and a `skeleton_issues` list of
+published-docstring skeleton violations.
+
+### `DirtyEntryModel` / `DirtyTreeResult`
+Result of `rrt_git_dirty_tree`: every dirty path, each marked `generated` when it
+matches `[tool.rrt.git].generated`, so a caller can decide instead of guessing.
+
+Fields:
+- `clean` — `True` when no entry counts as dirty (generated entries excluded when
+  `ignore_generated=True`)
+- `entries` — `status` (porcelain `XY`), `path`, `orig_path` (renames), `generated`
+- `patterns` — the configured generated patterns
+
+### `CommitsSinceResult`
+Result of `rrt_git_commits_since`: `%h %s` lines for `<ref>..HEAD` with `exclude`
+pathspecs left out, plus `count`.
+
+### `LandStepModel` / `LandResult`
+Result of `rrt_git_land`. One `LandStepModel` per step (`fast-forward`,
+`restore-generated`, `remove-untracked-generated`, `remove-worktree`,
+`delete-branch`) with `status` one of `done`, `skipped`, `would-run`, `failed`,
+`not-run`. `details` lists precondition problems when nothing ran.
+
+### `MergeCatchUpResult`
+Result of `rrt_git_catch_up`, a preview or the applied merge of the default branch.
+`conflicts_resolved` lists the conflicted paths rrt resolves, `refused` the ones it
+does not (the merge is aborted), `regenerated` the paths a writer rebuilt and `warnings`
+what the caller should know, such as a path kept at the default branch version. `merged`
+is true only after a merge commit exists, and `commit` is its sha. `notes` holds context
+such as how far behind the base the branch is. `error` is set when the run stopped.
+
+### `GateLineModel` / `GateRunResult`
+Result of `rrt_gate_run`: one `GateLineModel` per gate with `exit`, `expected_exit`
+and `ok`, so "failed as designed" is distinguishable from "failed". `exit` is `None`
+for a dry run, a missing executable, or a timeout.
+
+### `CheckFixModel` / `TreeBoardBaseModel` / `TreeBoardRowModel` / `TreeBoardResult`
+Result of `rrt_tree_board`: the arrivals board of the branch. `TreeBoardResult` carries the
+`status` (`ok`, `undeclared`, `forbidden-gate`, `base-unreachable` or `error`), the CLI
+`exit_code`, the `counts`, one `TreeBoardRowModel` per file and the untracked paths. Each
+row names its `gate`, `reason` and, when it fails and a command cures it, a `CheckFixModel`
+with that `command` and the files it `touches`. A row that only a config edit cures has a
+`hint` and no fix. `TreeBoardBaseModel` says how the
+base commit was resolved. The rename source of a row is `from_path`, because Pydantic
+cannot name a field `from`; the CLI's `--json` object calls it `from`.
+
+Fields of `TreeBoardResult`:
+- `error` — the board error or the unreachable-base message, with its `fetch` hint
+- `hint` — advice that is not a problem, such as the unconfigured-mode note
+- `markdown_first_line` — the stable first line of `rrt tree board --markdown`
 
 ### `RawLockData`
 Passthrough wrapper for arbitrary lock-style data when a structured tool model is not needed.
@@ -143,7 +197,7 @@ Methods:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -325,11 +379,50 @@ class FolderCheckResponse(BaseModel):
     error: str | None = None
 
 
+class ArchFindingEntry(BaseModel):
+    """One `rrt arch check` finding, classified against the baseline."""
+
+    kind: str
+    id: str
+    path: str
+    message: str
+    status: Literal["new", "baselined", "stale"]
+
+
+class ArchTemplateEntry(BaseModel):
+    """Self-test result for one `.rrt/templates/` kind."""
+
+    kind: str
+    ok: bool
+    problems: list[str] = Field(default_factory=list)
+
+
+class ArchCheckResponse(BaseModel):
+    """Architecture findings against `.rrt/architecture.baseline.toml`.
+
+    `exit_code` is what `rrt arch check` (plus `rrt arch new --check-templates`
+    when requested) would return with the same `strict` setting.
+    """
+
+    ok: bool
+    exit_code: int
+    strict: bool
+    root: str | None = None
+    baseline: str | None = None
+    new_count: int = 0
+    baselined_count: int = 0
+    stale_count: int = 0
+    findings: list[ArchFindingEntry] = Field(default_factory=list)
+    templates: list[ArchTemplateEntry] | None = None
+    error: str | None = None
+
+
 class DocsCheckResponse(BaseModel):
-    """Docs lockfile (.rrt/docs.lock.toml) drift status."""
+    """Docs lockfile (.rrt/docs.lock.toml) drift status and skeleton conformance."""
 
     is_current: bool
     messages: list[str] = Field(default_factory=list)
+    skeleton_issues: list[str] = Field(default_factory=list)
     error: str | None = None
 
 
@@ -341,3 +434,156 @@ class RawLockData(BaseModel):
     def to_flat(self) -> dict[str, Any]:
         """Return the raw lock data as a flat dict."""
         return self.data
+
+
+class DirtyEntryModel(BaseModel):
+    """One uncommitted path, marked when it matches a generated pattern."""
+
+    status: str
+    path: str
+    orig_path: str | None = None
+    generated: bool = False
+
+
+class DirtyTreeResult(BaseModel):
+    """Result of the dirty-tree check with generated-path awareness."""
+
+    clean: bool
+    ignore_generated: bool
+    entries: list[DirtyEntryModel] = Field(default_factory=list)
+    patterns: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class CommitsSinceResult(BaseModel):
+    """Commits in ``<ref>..HEAD`` with excluded pathspecs left out."""
+
+    ref: str
+    exclude: list[str] = Field(default_factory=list)
+    commits: list[str] = Field(default_factory=list)
+    count: int = 0
+    error: str | None = None
+
+
+class LandStepModel(BaseModel):
+    """One step of ``rrt_git_land`` and what happened to it."""
+
+    name: str
+    command: str
+    status: str
+    detail: str = ""
+
+
+class LandResult(BaseModel):
+    """Result of ``rrt_git_land`` (preview or applied)."""
+
+    branch: str
+    onto: str
+    dry_run: bool
+    landed: bool = False
+    worktree: str | None = None
+    steps: list[LandStepModel] = Field(default_factory=list)
+    worktrees_before: int | None = None
+    worktrees_after: int | None = None
+    branches_before: int | None = None
+    branches_after: int | None = None
+    cwd_removed: bool = False
+    notes: list[str] = Field(default_factory=list)
+    details: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class MergeCatchUpResult(BaseModel):
+    """Result of ``rrt_git_catch_up`` (preview or applied)."""
+
+    base: str | None
+    dry_run: bool
+    merged: bool = False
+    conflicts_resolved: list[str] = Field(default_factory=list)
+    refused: list[str] = Field(default_factory=list)
+    regenerated: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+    commit: str | None = None
+    notes: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class GateLineModel(BaseModel):
+    """One gate line judged against its expected exit."""
+
+    name: str
+    command: str
+    exit: int | None = None
+    expected_exit: int
+    ok: bool
+    error: str | None = None
+    output_tail: str = ""
+
+
+class GateRunResult(BaseModel):
+    """Result of ``rrt_gate_run``."""
+
+    ok: bool
+    dry_run: bool
+    lines: list[GateLineModel] = Field(default_factory=list)
+    error: str | None = None
+
+
+class CheckFixModel(BaseModel):
+    """The command that cures one finding and the files it rewrites."""
+
+    command: str
+    touches: list[str] = Field(default_factory=list)
+
+
+class TreeBoardBaseModel(BaseModel):
+    """How the base commit of the board was resolved.
+
+    ``sha`` is ``None`` when no base could be resolved. ``source`` is ``flag``,
+    ``gitlab-mr``, ``github-pr`` or ``merge-base``.
+    """
+
+    sha: str | None = None
+    source: str | None = None
+    default_ref: str | None = None
+    default_moved: bool = False
+
+
+class TreeBoardRowModel(BaseModel):
+    """One file the branch adds, removes, renames or regenerates.
+
+    ``from_path`` is the rename source; the CLI's ``--json`` object calls it ``from``.
+    """
+
+    group: str
+    path: str
+    change: str
+    from_path: str | None = None
+    gate: str
+    purpose: str | None = None
+    allowed: bool
+    reason: str
+    fix: CheckFixModel | None = None
+    alt_fix: CheckFixModel | None = None
+    hint: str | None = None
+
+
+class TreeBoardResult(BaseModel):
+    """Result of ``rrt_tree_board``.
+
+    ``exit_code`` is what ``rrt tree board`` would return with the same ``strict``
+    setting. ``error`` is set for an ``error`` or ``base-unreachable`` board.
+    """
+
+    status: str
+    ok: bool
+    strict: bool
+    exit_code: int
+    head: str | None = None
+    base: TreeBoardBaseModel
+    counts: dict[str, int] = Field(default_factory=dict)
+    rows: list[TreeBoardRowModel] = Field(default_factory=list)
+    untracked: list[str] = Field(default_factory=list)
+    markdown_first_line: str | None = None
+    hint: str | None = None
+    error: str | None = None

@@ -10,6 +10,8 @@ from mcp.types import ToolAnnotations
 
 from repo_release_tools import __version__ as _PKG_VERSION
 from repo_release_tools.mcp.models import BumpGroupResult, ConfigError, VersionGroupResult
+from repo_release_tools.version.scheme import VERSION_SCHEMES
+from repo_release_tools.version.semver import PRERELEASE_BASES
 
 
 def register(mcp: FastMCP) -> None:
@@ -59,6 +61,9 @@ def register(mcp: FastMCP) -> None:
         level: str,
         dry_run: bool = True,
         group: str | None = None,
+        base: str | None = None,
+        scheme: str | None = None,
+        pin_sync: bool | None = None,
     ) -> list[BumpGroupResult] | dict[str, Any]:
         """Preview or apply a version bump — use instead of editing version strings by hand.
 
@@ -71,6 +76,22 @@ def register(mcp: FastMCP) -> None:
         level: major | minor | patch | alpha | beta | rc. dry_run=True by default.
         group: restrict the bump to one ``[tool.rrt]`` version group; omit to bump every
         configured group (one :class:`BumpGroupResult` per group either way).
+        base: patch | minor | major | auto — the core an alpha/beta/rc bump targets
+        when the current version is FINAL. Same as the CLI's ``rrt bump rc --base``.
+        Omit it to use the group's ``prerelease_base`` config, which defaults to the
+        next patch (1.0.0 -> 1.0.1-rc.1; minor -> 1.1.0-rc.1; major -> 2.0.0-rc.1).
+        ``auto`` reads Conventional Commits since the last final tag: breaking ->
+        major, feat -> minor, else patch. Ignored once the version is already a
+        pre-release, so rc.1 -> rc.2 never moves the core.
+        scheme: semver | pep440 | calver — the grammar the version is read, bumped
+        and written in. Same as the CLI's ``rrt bump --scheme``. Omit it to use the
+        group's ``version_scheme`` config; unset there, it is inferred from the
+        primary target (calendar-shaped -> calver, pep621/python_version -> pep440,
+        else semver).
+        pin_sync: true updates every pin target, false updates none. Same as the CLI's
+        ``rrt bump --pin-sync`` / ``--no-pin-sync``. Omit it to follow the ``pin_policy``
+        config: by default pins move on final releases only, so an alpha/beta/rc bump
+        leaves them untouched and out of `changed_paths`.
 
         Runs the SAME pipeline as the ``rrt bump`` CLI command (preflight, version
         targets, pin targets, changelog promotion/generation, lockfile and generated-asset
@@ -83,6 +104,10 @@ def register(mcp: FastMCP) -> None:
         valid_levels = ("major", "minor", "patch", "alpha", "beta", "rc")
         if level not in valid_levels:
             return {"error": f"level must be one of: {', '.join(valid_levels)}"}
+        if base is not None and base not in PRERELEASE_BASES:
+            return {"error": f"base must be one of: {', '.join(PRERELEASE_BASES)}"}
+        if scheme is not None and scheme not in VERSION_SCHEMES:
+            return {"error": f"scheme must be one of: {', '.join(VERSION_SCHEMES)}"}
 
         config_error = ctx.lifespan_context.get("config_error")
         if config_error is not None:
@@ -112,13 +137,16 @@ def register(mcp: FastMCP) -> None:
                 no_commit=False,
                 no_verify=False,
                 no_changelog=False,
-                no_pin_sync=False,
+                no_pin_sync=pin_sync is False,
+                pin_sync=pin_sync is True,
                 no_update=False,
                 include_maintenance=False,
                 changelog_mode=None,
                 base_branch=None,
                 calver_scheme="YYYY.MM.DD",
                 verbose=0,
+                prerelease_base=base,
+                version_scheme=scheme,
             )
             try:
                 resolved = bump_cmd.resolve_bump_target(config, group_opts)
@@ -138,7 +166,7 @@ def register(mcp: FastMCP) -> None:
                 run_preflight(config, dry_run=dry_run, group=target_group)
 
                 branch_name = target_group.release_branch.format(version=new)
-                base = "<current>" if dry_run else git.current_branch(root)
+                base_ref = "<current>" if dry_run else git.current_branch(root)
 
                 if not dry_run and git.branch_exists(root, branch_name):
                     raise RuntimeError(
@@ -146,8 +174,12 @@ def register(mcp: FastMCP) -> None:
                         "choose a different version."
                     )
 
+                pin_group, pin_config = bump_cmd.apply_pin_override(
+                    target_group, config, group_opts
+                )
+                locks = bump_cmd.BumpLocks.measure(config, root)
                 changed_paths = bump_cmd.apply_bump_files(
-                    target_group, new, config, dry_run=dry_run
+                    pin_group, new, pin_config, dry_run=dry_run
                 )
 
                 effective_changelog_mode = bump_cmd.resolve_changelog_mode(target_group, None)
@@ -174,13 +206,17 @@ def register(mcp: FastMCP) -> None:
                         f"Generated asset refresh failed for group {target_group.name!r}."
                     )
 
+                changed_paths += locks.refresh(
+                    target_group, changed_paths, changelog=True, dry_run=dry_run
+                )
+
                 bump_cmd.finalize_bump_git(
                     target_group,
                     new,
                     changed_paths,
                     root,
                     branch_name=branch_name,
-                    base=base,
+                    base=base_ref,
                     force=False,
                     opts=group_opts,
                 )

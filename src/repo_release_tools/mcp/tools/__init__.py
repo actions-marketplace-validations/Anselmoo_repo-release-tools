@@ -7,8 +7,8 @@ invoke to inspect and mutate repo state.  Each module corresponds to one functio
 and exposes a single `register(mcp)` function that attaches its tools to the FastMCP
 instance.
 
-`register_tools(mcp)` (the public entry-point in this `__init__`) calls all six module
-registrations in dependency order.
+`register_tools(mcp)` (the public entry-point in this `__init__`) calls every module
+registration in dependency order.
 
 ## Tool modules
 
@@ -26,8 +26,8 @@ registrations in dependency order.
   (status, message, updated_at) as a list.
 - **`rrt_drift`** — Reads `.rrt/drift.lock.toml` and returns source drift entries.
   Drift indicates that source files have changed since the last `rrt drift update`.
-- **`rrt_tree`** — Reads `.rrt/tree.lock.toml` and returns the tree snapshot metadata
-  (tree_hash, entry_count, updated_at).
+- **`rrt_tree`** — Reads `.rrt/tree.lock.toml` and returns the raw lock plus `summary`
+  (schema, entry_count, tree_hash, paths).
 - **`rrt_artifacts`** — Reads `.rrt/artifacts.lock.toml` and returns registered artifact
   file metadata (path, description, hash, updated_at).
 ### `version_tools` → `rrt_version`, `rrt_bump`
@@ -37,6 +37,15 @@ registrations in dependency order.
 - **`rrt_bump`** — Preview or apply a semver bump across all version targets.  Defaults to
   `dry_run=True` for safety; set `dry_run=False` only after the user explicitly confirms.
   Accepts `level` = `"major"`, `"minor"`, `"patch"`, `"alpha"`, `"beta"`, or `"rc"`.
+  Optional `base` = `"patch"`, `"minor"`, `"major"`, or `"auto"` picks the core an
+  alpha/beta/rc bump targets from a final version, like the CLI's `--base`; omitted, it
+  falls back to the group's `prerelease_base` config (default: next patch).
+  Optional `scheme` = `"semver"`, `"pep440"`, or `"calver"` names the version grammar,
+  like the CLI's `--scheme`; omitted, it falls back to the group's `version_scheme`
+  config, which is inferred from the primary target when unset.
+  Optional `pin_sync` = true or false updates every pin target or none, like the CLI's
+  `--pin-sync` / `--no-pin-sync`; omitted, it falls back to `pin_policy` (default:
+  final releases only).
 
 ### `validation_tools` → `rrt_validate_branch`, `rrt_validate_commit`
 
@@ -51,12 +60,29 @@ registrations in dependency order.
 - **`rrt_changelog`** — Reads `CHANGELOG.md` and returns the entries for a given section
   (default: `"Unreleased"`). Returns a `ChangelogResponse`.
 
-### `git_tools` → `rrt_branch_new`
+### `git_tools` → `rrt_branch_new`, `rrt_git_dirty_tree`, `rrt_git_commits_since`, `rrt_git_land`, `rrt_git_catch_up`
 
 - **`rrt_branch_new`** — Creates (or previews) a conventional branch from a type + slug.
   Uses rrt branch naming helpers and runs `git checkout -b` when `dry_run=False`.
   Always defaults to `dry_run=True`. Returns a `BranchResult` with the full branch name
   and a suggested commit title.
+- **`rrt_git_dirty_tree`** — Lists every dirty path, each marked `generated` when it
+  matches `[tool.rrt.git].generated`. Read-only. Returns a `DirtyTreeResult`.
+- **`rrt_git_commits_since`** — Lists commits in `<ref>..HEAD` with `exclude` pathspecs
+  left out. Read-only. Returns a `CommitsSinceResult`.
+- **`rrt_git_land`** — Fast-forwards `onto`, removes the branch's worktree and deletes the
+  branch in one call, sharing `plan_land` / `apply_land` with `rrt git land`. Always
+  defaults to `dry_run=True`. Returns a `LandResult` with one entry per step.
+- **`rrt_git_catch_up`** — Merges the default branch into the current branch and rebuilds
+  rrt-owned files inside the merge commit, sharing `plan_catch_up` / `apply_catch_up` with
+  `rrt git catch-up`. A conflict rrt cannot resolve aborts the merge and is listed in
+  `refused`. Never pushes. Always defaults to `dry_run=True`. Returns a `MergeCatchUpResult`.
+
+### `gate_tools` → `rrt_gate_run`
+
+- **`rrt_gate_run`** — Runs `[[tool.rrt.gates]]` lines and returns `exit`,
+  `expected_exit` and `ok` per line. Always defaults to `dry_run=True`, because the lines
+  are repository-declared commands. Returns a `GateRunResult`.
 
 ### `publish_tools` → `rrt_publish_snapshot`
 
@@ -96,14 +122,28 @@ registrations in dependency order.
   source-owned docs. Read-only — never regenerates or writes files. Returns a
   `DocsCheckResponse` with `is_current` and any drift `messages`.
 
+### `arch_tools` → `rrt_arch_check`
+
+- **`rrt_arch_check`** — Checks the tree against `[tool.rrt.architecture]` and
+  `.rrt/architecture.baseline.toml`, optionally self-testing `.rrt/templates/` kinds.
+  Read-only — never writes the baseline or renders a template. Returns an
+  `ArchCheckResponse` with one `ArchFindingEntry` per finding (`new`, `baselined`, `stale`).
+
+### `tree_tools` → `rrt_tree_board`
+
+- **`rrt_tree_board`** — Lists the files the branch adds, removes or renames, each with its
+  gate, reason and the fix command for a failing one. Read-only — never writes
+  `.rrt/gates.toml`; `rrt tree declare` stays CLI-only. Shares `run_board` with
+  `rrt tree board`. Returns a `TreeBoardResult` with one `TreeBoardRowModel` per file.
+
 ## Response conventions
 
 All tools return Pydantic models (see `mcp.models`) serialised to JSON by FastMCP.
 Tools that can fail return an `error` field rather than raising an exception, so the
 AI assistant can report the failure gracefully without a tool error traceback.
 
-All mutating tools (`rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`) default to
-`dry_run=True`.
+All mutating tools (`rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`,
+`rrt_git_land`, `rrt_git_catch_up`, `rrt_gate_run`) default to `dry_run=True`.
 
 ## Adding a new tool module
 
@@ -116,16 +156,19 @@ from __future__ import annotations
 
 from fastmcp import FastMCP
 
+from .arch_tools import register as register_arch
 from .changelog_tools import register as register_changelog
 from .config_tools import register as register_config
 from .docs_tools import register as register_docs
 from .eol_tools import register as register_eol
 from .folder_tools import register as register_folder
+from .gate_tools import register as register_gate
 from .git_tools import register as register_git
 from .lock_tools import register as register_locks
 from .publish_tools import register as register_publish
 from .release_tools import register as register_release
 from .sync_tools import register as register_sync
+from .tree_tools import register as register_tree
 from .validation_tools import register as register_validation
 from .version_tools import register as register_version
 
@@ -144,3 +187,6 @@ def register_tools(mcp: FastMCP) -> None:
     register_sync(mcp)
     register_folder(mcp)
     register_docs(mcp)
+    register_arch(mcp)
+    register_gate(mcp)
+    register_tree(mcp)

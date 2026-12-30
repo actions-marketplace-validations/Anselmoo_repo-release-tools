@@ -9,18 +9,37 @@ description: "Generated command reference for the Git Workflow command group."
 
 {/* rrt:auto:start:toc */}
 - [`rrt branch`](#rrt-branch)
-  - [rrt branch](#rrt-branch-1)
+  - [Overview](#overview)
+  - [Responsibilities](#responsibilities)
+  - [Standard Format](#standard-format)
+  - [Built-in branch types](#built-in-branch-types)
+  - [Special names](#special-names)
+  - [AI helper and Bot branches](#ai-helper-and-bot-branches)
+  - [Custom branch and commit types](#custom-branch-and-commit-types)
+  - [Behavior](#behavior)
+  - [Examples](#examples)
+  - [Caveats](#caveats)
+  - [Related docs](#related-docs)
   - [`rrt branch new`](#rrt-branch-new)
   - [`rrt branch rescue`](#rrt-branch-rescue)
   - [`rrt branch rename`](#rrt-branch-rename)
 - [`rrt git`](#rrt-git)
-  - [rrt git](#rrt-git-1)
+  - [Overview](#overview-1)
+  - [Workflow map](#workflow-map)
+  - [Generated paths](#generated-paths)
+  - [Responsibilities](#responsibilities-1)
+  - [Notable behavior](#notable-behavior)
+  - [Examples](#examples-1)
+  - [Caveats](#caveats-1)
+  - [Related docs](#related-docs-1)
   - [`rrt git status`](#rrt-git-status)
   - [`rrt git diff`](#rrt-git-diff)
   - [`rrt git log`](#rrt-git-log)
+  - [`rrt git commits-since`](#rrt-git-commits-since)
   - [`rrt git doctor`](#rrt-git-doctor)
   - [`rrt git sync-status`](#rrt-git-sync-status)
   - [`rrt git check-dirty-tree`](#rrt-git-check-dirty-tree)
+  - [`rrt git generated`](#rrt-git-generated)
   - [`rrt git commit`](#rrt-git-commit)
   - [`rrt git commit-all`](#rrt-git-commit-all)
   - [`rrt git squash-local`](#rrt-git-squash-local)
@@ -30,16 +49,16 @@ description: "Generated command reference for the Git Workflow command group."
   - [`rrt git rebootstrap`](#rrt-git-rebootstrap)
   - [`rrt git purge-cache`](#rrt-git-purge-cache)
   - [`rrt git publish-snapshot`](#rrt-git-publish-snapshot)
+  - [`rrt git land`](#rrt-git-land)
+  - [`rrt git catch-up`](#rrt-git-catch-up)
   - [`rrt git backport-from-target`](#rrt-git-backport-from-target)
 {/* rrt:auto:end:toc */}
 
 ## `rrt branch`
 
-### rrt branch
-
 Branch command helpers and utilities for conventional branches.
 
-#### Overview
+### Overview
 
 The `rrt branch` command family provides a suite of helpers for managing
 semantic, conventionally-named Git branches. By enforcing a consistent naming
@@ -51,7 +70,7 @@ These helpers are particularly useful for teams practicing trunk-based
 development, where branch names often serve as the primary signal for
 automated release notes and CI workflow routing.
 
-#### Responsibilities
+### Responsibilities
 
 - validate branch names against project-specific prefix and slug rules
 - scaffold new branches using the canonical `<type>/<kebab-slug>` format
@@ -59,7 +78,7 @@ automated release notes and CI workflow routing.
 - "rescue" uncommitted work or divergent commits into new, semantic branches
 - provide actionable suggestions when a branch name violates repository policy
 
-#### Standard Format
+### Standard Format
 
 ```text
 <type>/[<scope>-]<kebab-case-description>
@@ -70,43 +89,74 @@ Example branches:
 - `fix/handle-tag-workflows`
 - `docs/split-readme-into-docs`
 
-#### Built-in branch types
+### Built-in branch types
 
 Conventional branch types are accepted out of the box:
 - `feat`, `fix`, `chore`, `docs`, `refactor`, `test`, `ci`, `perf`, `style`, `build`
 
-#### Special names
+### Special names
 
 These branch names are also valid:
 - `main`, `master`, `develop`
-- `release/v<semver>` (validated as a semver-aware special case)
+- release branches built from each version group's `release_branch` template
+  (default `release/v<version>`), with a SemVer, PEP 440 or CalVer version
 
-#### AI helper and Bot branches
+### AI helper and Bot branches
 
 Branches created by assistant-driven workflows or dependency bots are accepted with these prefixes:
 - `claude/...`, `codex/...`, `copilot/...`
 - `dependabot/...`, `renovate/...`
 
-Custom prefixes can be added via the `extra_branch_types` config key.
+### Custom branch and commit types
 
-#### Behavior
+A repository defines its own types in `[tool.rrt]`. Each table entry is a full definition:
+
+```toml
+[[tool.rrt.commit_types]]
+name = "security"
+description = "Security fix or hardening"
+changelog_section = "Security"   # false keeps it out of the changelog
+bump = "patch"                   # none | patch | minor
+
+[[tool.rrt.branch_types]]
+name = "design"
+description = "Design records and decisions"
+commit_types = ["docs", "chore"] # omitted allows any commit type
+slug = "kebab"                   # kebab | any
+```
+
+An entry with a built-in name overrides only the fields it sets. Hooks, MCP
+validators, changelog rendering, bump inference and `rrt branch new` read the
+same definitions. On a `design/...` branch the commit-msg hook rejects any
+type outside `commit_types`. The flat `extra_branch_types` and
+`extra_commit_types` lists stay as shorthand. `rrt config` lists every
+resolved type with its description.
+
+### Behavior
 
 - **new**: Creates and switches to a new branch. Moves dirty changes if requested.
 - **rename**: Rebuilds the current branch name based on new type, scope, or description.
 - **rescue**: Moves commits ahead of upstream to a fresh semantic branch.
 - **dry-run**: Previews all Git operations without modifying the repository.
 
-#### Examples
+### Examples
 
 - `rrt branch new feat "add parser"`
 - `rrt branch new fix "repair config loader" --scope api`
 - `rrt branch rename --type fix --scope api "fix config loader"`
 - `rrt branch rescue feat "rescue work in progress"`
 
-#### Caveats
+### Caveats
 
 - Branch slugs are limited to 60 characters by default.
 - Custom branch types can be added via configuration.
+- Agent and bot prefixes are accepted by the hooks but never created by `rrt branch new`.
+
+### Related docs
+
+- [rrt git](/repo-release-tools/commands/git_cmd/)
+- [Git workflow reference](/repo-release-tools/commands/git-workflow/)
+- [Generated CLI reference](/repo-release-tools/commands/rrt-cli/)
 
 ```text
 Usage:  rrt branch [OPTIONS] <branch_command>
@@ -225,11 +275,9 @@ Examples
 
 ## `rrt git`
 
-### rrt git
-
 Git workflow helpers for repository status, commit, sync, and history operations.
 
-#### Overview
+### Overview
 
 `repo-release-tools` ships a small set of opinionated Git workflows for branch
 health, commit drafting, sync, and history repair. The tool group favors compact,
@@ -239,13 +287,17 @@ operation.
 Most commands are designed to run from a Git work tree and emit a short
 summary first, followed by the details needed to act on the result.
 
-#### Workflow map
+### Workflow map
 
 - **Inspect**: `rrt git status`, `diff`, `log`, `doctor`, `sync-status`,
-  `check-dirty-tree`
+  `check-dirty-tree` (`--ignore-generated`), `commits-since`
 - **Draft commits**: `rrt git commit`, `commit-all`, `squash-local`
 - **Move and sync**: `rrt git sync`, `move`, `undo-safe`, `rebootstrap`
-- **Branch workflows**: `rrt branch new`, `rescue`, `rename`
+- **Branch workflows**: `rrt branch new`, `rescue`, `rename`, and `rrt git land`
+  to fast-forward, remove the worktree, and delete the branch in one process
+- **Catch up**: `rrt git catch-up` previews a merge of the default branch into
+  the current branch. `--apply` merges and regenerates the rrt-owned files in
+  the merge commit
 - **Publish**: `rrt git publish-snapshot` force-pushes a single-commit,
   no-history snapshot of tracked content to a secondary remote (e.g. a public
   mirror); `--exclude` drops specific paths (secrets, internal docs) from
@@ -253,7 +305,23 @@ summary first, followed by the details needed to act on the result.
   it fetches a publish target and lists commits pending backport to the
   primary, along with the exact commands to cherry-pick them manually.
 
-#### Responsibilities
+### Generated paths
+
+`[tool.rrt.git].generated` lists files that tooling or hooks regenerate. Each
+entry is a git glob pathspec anchored at the repository root. A `*` stops at
+`/`, while `**` crosses directories. The list is empty unless you declare it.
+
+```toml
+[tool.rrt.git]
+generated = ["HANDOFF.md", ".rrt/*.lock.toml"]
+```
+
+Git does the matching on every surface, so a pattern means the same everywhere.
+`check-dirty-tree --ignore-generated` lists matching paths instead of failing.
+`land --restore-generated` restores tracked matches and deletes untracked ones.
+`commits-since --exclude-generated` leaves matching paths out of the count.
+
+### Responsibilities
 
 - provide a high-level API for common Git operations used in release flows
 - enforce repository policies during commit drafting and branch management
@@ -261,7 +329,7 @@ summary first, followed by the details needed to act on the result.
 - generate human-friendly summaries of repository state and history
 - ensure safe operation through dry-run modes and state validation
 
-#### Notable behavior
+### Notable behavior
 
 - **Commit Drafting**: `rrt git commit` infers the commit type from the current
   branch only when the branch follows the conventional `type/slug` format.
@@ -271,16 +339,99 @@ summary first, followed by the details needed to act on the result.
   rewrite history, with `rebootstrap` requiring explicit confirmation.
 - **Validation**: Refuses to continue in unsafe states, such as unresolved
   conflicts or in-progress merges.
+- **Latest tag lookup**: `latest_tag` and `latest_final_tag` pick a group's
+  newest release tag. Only tags starting with the group's `tag_prefix` count.
+  The remainder must parse as SemVer or CalVer; anything else is skipped.
+  Tags sort by version precedence, so `v1.0.0` beats `v1.0.0-rc.2`.
+  `latest_final_tag` ignores pre-releases. `rrt bump`, `rrt release notes` and
+  `rrt tag` all share this lookup.
 
-#### Examples
+### Examples
 
 - `rrt git status`
 - `rrt git commit "refresh help examples"`
 - `rrt git sync --dry-run`
 - `rrt git squash-local --base-ref origin/main "ship parser"`
 - `rrt git rebootstrap --yes-i-know-this-destroys-history --dry-run`
+- `rrt git land feat/parser --restore-generated`
+- `rrt git commits-since v1.2.0 --exclude HANDOFF.md --count`
+- `rrt git check-dirty-tree --ignore-generated`
+- `rrt git catch-up`
+- `rrt git catch-up --dry-run`
+- `rrt git catch-up --apply`
+- `rrt git catch-up --base origin/develop --no-fetch --json`
 
-#### See also
+### Caveats
+
+- `undo-safe` and `rebootstrap` rewrite repository history. `rebootstrap`
+  requires explicit confirmation before it destroys anything.
+- `sync` and `move` stash your local changes automatically and restore them
+  afterwards. The working tree is touched even on a run you expected to be
+  read-only.
+- `rrt git commit` only infers the commit type from the branch when that
+  branch follows the conventional `type/slug` format.
+- These commands refuse to continue in unsafe states, such as unresolved
+  conflicts or an in-progress merge.
+- The latest-tag lookup matches the prefix literally, not as a glob. With
+  prefix `v`, a tag named `vnext` is ignored rather than breaking the range.
+  Build metadata never decides precedence; equal versions fall back to tag name.
+- `land` is local only and never pushes. It deletes the branch with `-D` only
+  after checking that `--onto` contains it, because `-d` checks against HEAD.
+- `catch-up` previews by default, and only `--apply` merges. `--dry-run` spells
+  out the default and cannot be combined with `--apply`. It never pushes
+  and never rebases.
+- `catch-up` refuses a dirty worktree. Untracked files count, whatever
+  `status.showUntrackedFiles` says. It also refuses a merge or rebase in progress.
+- `catch-up` resolves a conflict in an rrt-owned file. In `.rrt/gates.toml` it
+  takes the union of both sides. In a docs-map file it takes the current
+  branch's side of each conflict hunk inside the `rrt-docs-map` anchors.
+  `rrt docs map` then regenerates those blocks.
+- Any other rrt state file (the docs lock, the tree manifest and the
+  architecture baseline) and any path in `[tool.rrt.git].generated` take
+  the default-branch version. A writer rebuilds it only where one exists.
+  The tree lock and the docs map always have one. The artifacts, drift and health
+  locks have one when they conflicted. A generated path has one when a generator is
+  configured. State files that no writer rebuilds, such as
+  `.rrt/architecture.baseline.toml`, and generated paths without a generator
+  keep the default-branch version and print a warning.
+- `catch-up` refuses a conflict in a file rrt does not own. That includes
+  hand-written `.rrt/` files such as `.rrt/templates/**`. It also refuses
+  gates entries with different purposes and docs-map prose outside the anchors.
+- `catch-up --apply` always runs the tree-lock and docs-map writers once the
+  repository has them. The artifacts, drift and health writers run only when
+  their lock conflicted. A configured generator runs only when its generated path
+  conflicted. Files these writers create are staged into the merge commit. If
+  anything would miss the merge commit, it aborts and restores the repo.
+- The merge commit carries the subject git writes for merging the base by name,
+  such as `Merge remote-tracking branch 'origin/main'`. It still merges the exact
+  commit the plan resolved.
+- A commit hook that fails during `--apply` aborts the merge. The error shows the
+  full hook output. A hook that edits files must be run and its fixes committed
+  first.
+- An abort removes only the new untracked files that rrt owns. Another file that
+  appeared during the run stays in place and is named in a warning.
+- On a branch that is already up to date, the preview lists no writers and
+  does not ask for `--apply`, and `regenerated` is empty.
+- The `catch-up` preview predicts with the pre-merge config. `--apply` plans
+  from the merged config, so a merge that changes `[tool.rrt]` can regenerate
+  more than the preview listed.
+- `catch-up --json` prints one object with `base`, `dry_run`, `merged`,
+  `conflicts_resolved`, `refused`, `regenerated`, `warnings`, `commit` and `error`.
+  The exit code is 0 or 1.
+- A file that records HEAD can never be committed current. Exclude it with
+  `commits-since --exclude`, and "one commit behind" becomes its resting state.
+- Shell exit codes hide errors that rrt reports explicitly. After a pipeline,
+  `$?` is the last element's exit, so gate lines run with `pipefail`.
+- `grep -q` exits 2 on a missing file and 1 on no match. An `if` reads both
+  as false.
+- `git merge-base --is-ancestor` exits 128 on error. The `is_ancestor` helper
+  raises on it instead of answering "no".
+- `git add <dir>` refuses a gitignored directory even when files inside are
+  tracked. Use `git add -u <dir>` for tracked files there.
+- zsh does not word-split unquoted variables. `rrt gate run` executes string
+  lines through explicit `bash`, never the caller's shell.
+
+### Related docs
 
 - [Conventional branches](/repo-release-tools/commands/branch/)
 - [Generated CLI reference](/repo-release-tools/commands/rrt-cli/)
@@ -296,9 +447,11 @@ Arguments
   status                Show a compact branch and worktree status view.
   diff                  Show a compact diff using rrt glyph formatting.
   log                   Show a compact commit history view.
+  commits-since         List commits since a ref, optionally excluding paths such as generated files.
   doctor                Run a compact repository health report for rrt workflows.
   sync-status           Analyze unresolved conflicts and whether sync/rebase work is needed.
   check-dirty-tree      Exit non-zero when the working tree is dirty. Useful in hooks and CI.
+  generated             List the paths rrt owns: generated files, .rrt state and docs-map targets.
   commit                Create a conventional commit, inferring type from the current branch.
   commit-all            Stage all files and create a conventional commit from the branch context.
   squash-local          Squash local commits since upstream or a base ref into one commit.
@@ -308,6 +461,8 @@ Arguments
   rebootstrap           Destroy current git history and create a fresh repository history.
   purge-cache           Expire reflogs and run git garbage collection.
   publish-snapshot      Force-push a single-commit snapshot of tracked content to a secondary remote.
+  land                  Fast-forward a branch onto its target, remove its worktree and delete it.
+  catch-up              Merge the default branch into this branch and regenerate rrt files (preview by default).
   backport-from-target  List commits pending backport from a publish-snapshot target.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -323,6 +478,8 @@ Examples
   $ rrt git commit --type fix "make output clearer"
   $ rrt git sync
   $ rrt git undo-safe
+  $ rrt git land feat/parser --dry-run
+  $ rrt git commits-since v1.2.0 --exclude HANDOFF.md
   $ rrt git publish-snapshot --remote mirror --dry-run
   $ rrt git backport-from-target demo
 ```
@@ -399,6 +556,34 @@ Examples
   $ rrt git log --limit 20
 ```
 
+### `rrt git commits-since`
+
+```text
+Usage:  rrt git commits-since [OPTIONS] <ref>
+
+List commits in <ref>..HEAD. --exclude drops commits that only touch the given git glob pathspecs, so a file that records HEAD can leave itself out.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  <ref>                Starting ref (exclusive), e.g. a tag.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help           Show this message and exit.
+  --exclude PATTERN    Git glob pathspec (repo-root relative) to leave out. Repeatable.
+  --exclude-generated  Also leave out every [tool.rrt.git].generated pattern.
+  --count              Print only the number of commits.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git commits-since v1.2.0
+  $ rrt git commits-since origin/main --exclude HANDOFF.md --count
+  $ rrt git commits-since HEAD~5 --exclude-generated
+```
+
 ### `rrt git doctor`
 
 ```text
@@ -461,12 +646,38 @@ Arguments
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  -h, --help  Show this message and exit.
+  -h, --help          Show this message and exit.
+  --ignore-generated  Do not count paths matching [tool.rrt.git].generated as dirty; list them instead.
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Examples
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   $ rrt git check-dirty-tree
+  $ rrt git check-dirty-tree --ignore-generated
+```
+
+### `rrt git generated`
+
+```text
+Usage:  rrt git generated [OPTIONS]
+
+List tracked files matching [tool.rrt.git].generated, the .rrt/*.toml state files and the [tool.rrt.docs.map] target files, one repo-relative path per line.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help  Show this message and exit.
+  --json      Print one JSON object with the patterns and each path's source.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git generated
+  $ rrt git generated --json
 ```
 
 ### `rrt git commit`
@@ -720,6 +931,67 @@ Examples
   $ rrt git publish-snapshot demo --yes-i-know-this-overwrites-remote-history
   $ rrt git publish-snapshot --remote mirror --branch main --message "Initial commit" --yes-i-know-this-overwrites-remote-history
   $ rrt git publish-snapshot --remote mirror --exclude 'docs/internal/*' --dry-run
+```
+
+### `rrt git land`
+
+```text
+Usage:  rrt git land [OPTIONS] <branch>
+
+Land a finished branch in one process: fast-forward --onto, restore generated paths if asked, remove the branch's worktree, and delete the branch. All checks run before any change; re-running after a failure skips finished steps.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  <branch>             Local branch to land.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help           Show this message and exit.
+  --onto BRANCH        Branch to fast-forward (default: main).
+  --restore-generated  Discard changes to [tool.rrt.git].generated paths in the worktree first: restore tracked files and delete untracked ones.
+  --keep-branch        Keep the branch after landing it.
+  --dry-run            Preview without changing git.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git land feat/parser --dry-run
+  $ rrt git land feat/parser
+  $ rrt git land feat/parser --onto develop --restore-generated
+  $ rrt git land feat/parser --keep-branch
+```
+
+### `rrt git catch-up`
+
+```text
+Usage:  rrt git catch-up [OPTIONS]
+
+Merge the default branch into the current branch. Without --apply this only previews. rrt-owned files that conflict are regenerated inside the merge commit; a conflict in any other file is refused and the merge is aborted. A merge or rebase already in progress and a dirty worktree are refused before anything changes. Never pushes and never rebases.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Arguments
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Options
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  -h, --help  Show this message and exit.
+  --base REF  Ref to merge in (default: <primary_remote>/<default branch>).
+  --apply     Perform the merge and commit it instead of previewing.
+  --dry-run   Preview the merge without changing anything (the default); not with --apply.
+  --no-fetch  Do not fetch the base first; plan against the local copy.
+  --json      Emit one JSON object with the result and the fix command (for agents and CI).
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Examples
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  $ rrt git catch-up
+  $ rrt git catch-up --dry-run
+  $ rrt git catch-up --apply
+  $ rrt git catch-up --base origin/develop --no-fetch
+  $ rrt git catch-up --json
 ```
 
 ### `rrt git backport-from-target`

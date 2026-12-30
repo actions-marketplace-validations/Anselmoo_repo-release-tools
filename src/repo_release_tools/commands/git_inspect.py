@@ -10,11 +10,16 @@
   sync base.
 - `check-dirty-tree` exits non-zero when the worktree is dirty, which makes it
   useful for hooks and CI.
+- `generated` lists the paths rrt owns: tracked files matching
+  `[tool.rrt.git].generated`, the `.rrt/*.toml` state files, and the docs-map
+  targets. `--json` prints one object for scripts.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 from dataclasses import dataclass
@@ -24,9 +29,20 @@ from repo_release_tools.commands._git_shared import (
     STATUS_MAX,
     conflict_status_lines,
     load_status_lines,
+    split_generated_dirt,
     summarize_status,
 )
-from repo_release_tools.config import load_extra_branch_types
+from repo_release_tools.commands.docs_map import iter_target_directories
+from repo_release_tools.config import (
+    MapConfig,
+    is_missing_tool_rrt_error,
+    load_config,
+    load_git_config,
+    load_release_branch_templates,
+    load_type_registry,
+)
+from repo_release_tools.conventions import TypeRegistry
+from repo_release_tools.state import rrt_dir
 from repo_release_tools.ui import GLYPHS, VerbosePrinter
 from repo_release_tools.workflow import git
 from repo_release_tools.workflow.hooks import (
@@ -44,11 +60,20 @@ GIT_DIFF_EXAMPLES = "  $ rrt git diff\n  $ rrt git diff --staged\n  $ rrt git di
 
 GIT_LOG_EXAMPLES = "  $ rrt git log\n  $ rrt git log --limit 20"
 
+GIT_COMMITS_SINCE_EXAMPLES = """\
+  $ rrt git commits-since v1.2.0
+  $ rrt git commits-since origin/main --exclude HANDOFF.md --count
+  $ rrt git commits-since HEAD~5 --exclude-generated"""
+
 GIT_DOCTOR_EXAMPLES = "  $ rrt git doctor\n  $ rrt git doctor --changelog-file docs/CHANGELOG.md"
 
 GIT_SYNC_STATUS_EXAMPLES = "  $ rrt git sync-status\n  $ rrt git sync-status --base-ref origin/main"
 
-GIT_CHECK_DIRTY_TREE_EXAMPLES = "  $ rrt git check-dirty-tree"
+GIT_CHECK_DIRTY_TREE_EXAMPLES = """\
+  $ rrt git check-dirty-tree
+  $ rrt git check-dirty-tree --ignore-generated"""
+
+GIT_GENERATED_EXAMPLES = "  $ rrt git generated\n  $ rrt git generated --json"
 
 
 def describe_sync_relation(*, ahead: int, behind: int, base_ref: str | None) -> str:
@@ -234,6 +259,7 @@ def _compute_changelog_problem(
     branch_name: str,
     changelog_file: str,
     root: Path,
+    registry: TypeRegistry | None = None,
 ) -> str | None:
     """Return a changelog problem message, or ``None`` when no changelog work is required.
 
@@ -241,7 +267,9 @@ def _compute_changelog_problem(
     HEAD's changed files (via ``git diff-tree``) when *latest_subject*
     indicates changelog work is expected for this commit type.
     """
-    if not latest_subject or not commit_subject_requires_changelog(latest_subject):
+    if not latest_subject or not commit_subject_requires_changelog(
+        latest_subject, registry=registry
+    ):
         return None
     changed_files = git.capture(
         ["git", "diff-tree", "--no-commit-id", "--name-only", "--root", "-r", "HEAD"],
@@ -336,9 +364,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ahead, behind = (0, 0) if upstream is None else git.ahead_behind(root, upstream)
     latest_subject = git.capture(["git", "log", "-1", "--pretty=%s"], root).strip()
 
-    branch_problem = validate_branch_name(branch_name, extra_types=load_extra_branch_types(root))
+    types = load_type_registry(root)
+    branch_problem = validate_branch_name(
+        branch_name, registry=types, release_branches=load_release_branch_templates(root)
+    )
     subject_problem = (
-        validate_commit_subject(latest_subject) if latest_subject else "No commits found."
+        validate_commit_subject(latest_subject, registry=types, branch=branch_name)
+        if latest_subject
+        else "No commits found."
     )
     dirty_problem = "Working tree has uncommitted changes." if status_lines else None
     operation_problem = (
@@ -355,6 +388,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         branch_name=branch_name,
         changelog_file=opts.changelog_file,
         root=root,
+        registry=types,
     )
 
     summary = summarize_status(branch_name, status_lines, upstream=upstream, root=root)
@@ -409,6 +443,70 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 @dataclass(frozen=True)
+class CommitsSinceOptions:
+    """Typed view of ``argparse.Namespace`` for ``rrt git commits-since``."""
+
+    verbose: int
+    ref: str
+    exclude: tuple[str, ...]
+    exclude_generated: bool
+    count: bool
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> CommitsSinceOptions:
+        """Build a :class:`CommitsSinceOptions` from a parsed ``argparse.Namespace``."""
+        return cls(
+            verbose=getattr(args, "verbose", 0) or 0,
+            ref=args.ref,
+            exclude=tuple(getattr(args, "exclude", None) or ()),
+            exclude_generated=bool(getattr(args, "exclude_generated", False)),
+            count=bool(getattr(args, "count", False)),
+        )
+
+
+def cmd_commits_since(args: argparse.Namespace) -> int:
+    """List commits in ``<ref>..HEAD``, optionally excluding paths from the count.
+
+    A generated file that records HEAD can exclude itself, which makes "one
+    commit behind" its correct resting state. An unknown ref exits 1 rather
+    than reporting zero commits.
+    """
+    opts = CommitsSinceOptions.from_args(args)
+    root = Path.cwd()
+    p = VerbosePrinter(verbose=opts.verbose)
+    if not git.is_git_repository(root):
+        p.line(f"{root} is not inside a Git work tree.", ok=False, stream=sys.stderr)
+        return 1
+    exclude = list(opts.exclude)
+    try:
+        if opts.exclude_generated:
+            exclude += load_git_config(root).generated
+        lines = git.commits_since(root, opts.ref, exclude=exclude)
+    except (RuntimeError, ValueError) as exc:
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        return 1
+
+    if opts.count:
+        sys.stdout.write(f"{len(lines)}\n")
+        return 0
+
+    p.blank_line()
+    p.header(
+        f"Commits since {opts.ref}",
+        Count=str(len(lines)),
+        Excluded=", ".join(exclude) or "nothing",
+    )
+    if not lines:
+        p.ok(f"HEAD has no commits beyond {opts.ref} that touch included paths.")
+        return 0
+    p.section("Commits")
+    for line in lines:
+        sha, _, subject = line.partition(" ")
+        p.list_item(GLYPHS.git.log_line(sha, subject))
+    return 0
+
+
+@dataclass(frozen=True)
 class CheckDirtyTreeOptions:
     """Typed view of ``argparse.Namespace`` for ``rrt git check-dirty-tree``.
 
@@ -418,18 +516,22 @@ class CheckDirtyTreeOptions:
     """
 
     verbose: int
+    ignore_generated: bool = False
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> CheckDirtyTreeOptions:
         """Build a :class:`CheckDirtyTreeOptions` from a parsed ``argparse.Namespace``.
 
         ``verbose`` is set globally by cli.py's parser, so a Namespace produced
-        by argparse always carries it. The getattr fallback exists only because
+        by argparse always carries it. The getattr fallbacks exist only because
         several tests in tests/commands/test_git_inspect.py call
-        cmd_check_dirty_tree with a bare ``argparse.Namespace()`` that never
-        sets ``verbose``.
+        cmd_check_dirty_tree with a bare ``argparse.Namespace()`` that sets
+        neither ``verbose`` nor ``ignore_generated``.
         """
-        return cls(verbose=getattr(args, "verbose", 0) or 0)
+        return cls(
+            verbose=getattr(args, "verbose", 0) or 0,
+            ignore_generated=bool(getattr(args, "ignore_generated", False)),
+        )
 
 
 def cmd_check_dirty_tree(args: argparse.Namespace) -> int:
@@ -441,6 +543,8 @@ def cmd_check_dirty_tree(args: argparse.Namespace) -> int:
         p = VerbosePrinter(verbose=verbose)
         p.line(f"{root} is not inside a Git work tree.", ok=False, stream=sys.stderr)
         return 1
+    if opts.ignore_generated:
+        return _check_dirty_tree_ignoring_generated(root, verbose=verbose)
     p = VerbosePrinter(verbose=verbose)
     if git.working_tree_clean(root):
         branch_name = git.current_branch(root) or "<detached>"
@@ -469,6 +573,182 @@ def cmd_check_dirty_tree(args: argparse.Namespace) -> int:
     if len(changed) > STATUS_MAX:
         p.action(f"…and {len(changed) - STATUS_MAX} more", stream=sys.stderr)
     return 1
+
+
+def _check_dirty_tree_ignoring_generated(root: Path, *, verbose: int) -> int:
+    """Run the dirty-tree check with ``[tool.rrt.git].generated`` paths ignored.
+
+    Generated entries are still listed, so a regenerated manifest is visible
+    without reading as work in progress. Only non-generated dirt fails.
+    """
+    p = VerbosePrinter(verbose=verbose)
+    try:
+        split = split_generated_dirt(root)
+    except (RuntimeError, ValueError) as exc:
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        return 1
+    if not split.patterns:
+        p.warn(
+            "No [tool.rrt.git].generated patterns are configured, so nothing is ignored.",
+            stream=sys.stderr,
+        )
+    stream = sys.stderr if split.other else None
+    if split.other:
+        p.warn("Working tree has uncommitted changes.", stream=sys.stderr)
+        for entry in split.other[:STATUS_MAX]:
+            p.file_entry(*git.classify_status_line(entry.short_line), stream=sys.stderr)
+        if len(split.other) > STATUS_MAX:
+            p.action(f"…and {len(split.other) - STATUS_MAX} more", stream=sys.stderr)
+    else:
+        p.ok("Working tree is clean (generated paths ignored).")
+    for entry in split.generated[:STATUS_MAX]:
+        p.action(f"generated (ignored): {entry.path}", stream=stream)
+    if len(split.generated) > STATUS_MAX:
+        p.action(f"…and {len(split.generated) - STATUS_MAX} more generated", stream=stream)
+    return 1 if split.other else 0
+
+
+@dataclass(frozen=True)
+class GeneratedOptions:
+    """Typed view of ``argparse.Namespace`` for ``rrt git generated``.
+
+    Attributes:
+        verbose: Verbosity level set by the global parser.
+        json: Print one JSON object instead of one path per line.
+    """
+
+    verbose: int
+    json: bool
+
+    @classmethod
+    def from_args(cls, args: argparse.Namespace) -> GeneratedOptions:
+        """Build a :class:`GeneratedOptions` from a parsed ``argparse.Namespace``.
+
+        The getattr fallbacks absorb callers that pass a bare namespace
+        without the global ``verbose`` flag.
+        """
+        return cls(
+            verbose=getattr(args, "verbose", 0) or 0,
+            json=bool(getattr(args, "json", False)),
+        )
+
+
+def _load_generated_settings(root: Path) -> tuple[tuple[str, ...], MapConfig | None]:
+    """Return the ``[tool.rrt.git].generated`` patterns and the docs-map config of *root*.
+
+    A repository without an rrt config yields no patterns and no docs map.
+    Any other configuration error raises ``ValueError``.
+    """
+    try:
+        config = load_config(root)
+    except FileNotFoundError:
+        return (), None
+    except ValueError as exc:
+        if is_missing_tool_rrt_error(exc):
+            return (), None
+        raise ValueError(f"Failed to load rrt configuration: {exc}") from exc
+    return config.git.generated, config.docs.map if config.docs is not None else None
+
+
+def _lock_paths(root: Path) -> list[str]:
+    """Return the repo-relative ``.rrt/*.toml`` state files that exist under *root*."""
+    state_dir = rrt_dir(root)
+    if not state_dir.is_dir():
+        return []
+    return [
+        path.relative_to(root).as_posix() for path in state_dir.glob("*.toml") if path.is_file()
+    ]
+
+
+def _docs_map_paths(root: Path, map_config: MapConfig | None) -> list[str]:
+    """Return the repo-relative docs-map target files that exist under *root*."""
+    if map_config is None:
+        return []
+    targets = (
+        directory / map_config.file_name for directory in iter_target_directories(map_config, root)
+    )
+    return [target.relative_to(root).as_posix() for target in targets if target.is_file()]
+
+
+def collect_generated_paths(root: Path) -> tuple[tuple[str, ...], list[tuple[str, str]]]:
+    """Collect every rrt-owned path under *root* with the source that claims it.
+
+    Sources are tried in this order, and a path keeps the first one that
+    names it: ``git.generated`` (tracked files matching a configured
+    pattern), ``rrt-lock`` (``.rrt/*.toml``) and ``docs-map`` (existing
+    target files of ``[tool.rrt.docs.map]``).
+
+    Args:
+        root: Repository root.
+
+    Returns:
+        The configured patterns and the ``(path, source)`` pairs sorted by path.
+
+    Raises:
+        ValueError: When the rrt configuration is invalid.
+        RuntimeError: When git cannot list the tracked files.
+    """
+    patterns, map_config = _load_generated_settings(root)
+    by_source = (
+        ("git.generated", git.tracked_paths_matching(root, patterns)),
+        ("rrt-lock", _lock_paths(root)),
+        ("docs-map", _docs_map_paths(root, map_config)),
+    )
+    owners: dict[str, str] = {}
+    for source, paths in by_source:
+        for path in paths:
+            owners.setdefault(path, source)
+    return patterns, sorted(owners.items())
+
+
+def _write_paths(paths: list[str]) -> None:
+    """Write one path per line to stdout, even when a name is not valid UTF-8.
+
+    Names read from git carry ``surrogateescape`` code points, which a text
+    stream cannot encode. The bytes go straight to ``sys.stdout.buffer`` when
+    it exists; a stream without one gets the same bytes decoded with
+    ``replace`` so the write cannot raise.
+    """
+    sys.stdout.flush()
+    data = b"".join(os.fsencode(path) + b"\n" for path in paths)
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        buffer.write(data)
+        buffer.flush()
+        return
+    sys.stdout.write(data.decode(sys.stdout.encoding or "utf-8", errors="replace"))
+
+
+def cmd_generated(args: argparse.Namespace) -> int:
+    """List the paths rrt owns: generated files, ``.rrt`` state and docs-map targets.
+
+    Text mode prints one repo-relative path per line. ``--json`` prints one
+    object with the configured ``patterns`` and a ``paths`` list of
+    ``{"path", "source"}`` entries. Exit 1 outside a git work tree or on a
+    configuration or git error.
+    """
+    opts = GeneratedOptions.from_args(args)
+    cwd = Path.cwd()
+    p = VerbosePrinter(verbose=opts.verbose)
+    found = git.repository_root(cwd)
+    if found is None:
+        p.line(f"{cwd} is not inside a Git work tree.", ok=False, stream=sys.stderr)
+        return 1
+    root = found.resolve()
+    try:
+        patterns, entries = collect_generated_paths(root)
+    except (RuntimeError, ValueError) as exc:
+        p.line(str(exc), ok=False, stream=sys.stderr)
+        return 1
+    if opts.json:
+        payload = {
+            "patterns": list(patterns),
+            "paths": [{"path": path, "source": source} for path, source in entries],
+        }
+        sys.stdout.write(json.dumps(payload) + "\n")
+    else:
+        _write_paths([path for path, _ in entries])
+    return 0
 
 
 @dataclass(frozen=True)
@@ -792,7 +1072,7 @@ def cmd_diff(args: argparse.Namespace) -> int:
 
 
 def register_inspect(git_sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
-    """Register status, diff, log, doctor, sync-status, and check-dirty-tree."""
+    """Register status, diff, log, doctor, sync-status, check-dirty-tree, and generated."""
     status_parser = git_sub.add_parser(
         "status",
         help="Show a compact branch and worktree status view.",
@@ -835,6 +1115,35 @@ def register_inspect(git_sub: argparse._SubParsersAction[argparse.ArgumentParser
     )
     log_parser.set_defaults(handler=cmd_log)
 
+    commits_since_parser = git_sub.add_parser(
+        "commits-since",
+        help="List commits since a ref, optionally excluding paths such as generated files.",
+        description=(
+            "List commits in <ref>..HEAD. --exclude drops commits that only touch the "
+            "given git glob pathspecs, so a file that records HEAD can leave itself out."
+        ),
+        epilog=GIT_COMMITS_SINCE_EXAMPLES,
+    )
+    commits_since_parser.add_argument("ref", help="Starting ref (exclusive), e.g. a tag.")
+    commits_since_parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="PATTERN",
+        help="Git glob pathspec (repo-root relative) to leave out. Repeatable.",
+    )
+    commits_since_parser.add_argument(
+        "--exclude-generated",
+        action="store_true",
+        help="Also leave out every [tool.rrt.git].generated pattern.",
+    )
+    commits_since_parser.add_argument(
+        "--count",
+        action="store_true",
+        help="Print only the number of commits.",
+    )
+    commits_since_parser.set_defaults(handler=cmd_commits_since)
+
     doctor_parser = git_sub.add_parser(
         "doctor",
         help="Run a compact repository health report for rrt workflows.",
@@ -868,4 +1177,25 @@ def register_inspect(git_sub: argparse._SubParsersAction[argparse.ArgumentParser
         description="Exit non-zero when the working tree is dirty and print a compact status summary for hooks or CI.",
         epilog=GIT_CHECK_DIRTY_TREE_EXAMPLES,
     )
+    dirty_parser.add_argument(
+        "--ignore-generated",
+        action="store_true",
+        help="Do not count paths matching [tool.rrt.git].generated as dirty; list them instead.",
+    )
     dirty_parser.set_defaults(handler=cmd_check_dirty_tree)
+
+    generated_parser = git_sub.add_parser(
+        "generated",
+        help="List the paths rrt owns: generated files, .rrt state and docs-map targets.",
+        description=(
+            "List tracked files matching [tool.rrt.git].generated, the .rrt/*.toml state "
+            "files and the [tool.rrt.docs.map] target files, one repo-relative path per line."
+        ),
+        epilog=GIT_GENERATED_EXAMPLES,
+    )
+    generated_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print one JSON object with the patterns and each path's source.",
+    )
+    generated_parser.set_defaults(handler=cmd_generated)

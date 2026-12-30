@@ -31,6 +31,43 @@
       ],
       "description": "How changelog entries are written. 'incremental' = append per commit; 'squash' = accumulate then promote on release."
     },
+    "tag_prefix": {
+      "type": "string",
+      "default": "v",
+      "description": "Prefix for this unit's release tags. Used as the default for 'rrt tag create/check --prefix' and to anchor the generated changelog range to the unit's own latest tag.",
+      "examples": [
+        "v",
+        "sdk-v",
+        ""
+      ]
+    },
+    "prerelease_base": {
+      "type": "string",
+      "enum": [
+        "patch",
+        "minor",
+        "major",
+        "auto"
+      ],
+      "default": "patch",
+      "description": "Which core a pre-release channel (alpha, beta, rc) targets when started from a FINAL version. 'patch' (default): 1.0.0 -> 1.0.1-rc.1; 'minor': 1.0.0 -> 1.1.0-rc.1; 'major': 1.0.0 -> 2.0.0-rc.1; 'auto': level from Conventional Commits since the last FINAL tag (breaking -> major, feat -> minor, else patch). Advancing inside a channel (rc.1 -> rc.2) or switching channel (beta.2 -> rc.1) never changes the core. A version_groups entry overrides this global value."
+    },
+    "version_scheme": {
+      "type": "string",
+      "enum": [
+        "semver",
+        "pep440",
+        "calver"
+      ],
+      "description": "The grammar the version is read, bumped and written in: 'semver' (1.2.3-rc.1), 'pep440' (1.2.3rc1) or 'calver' (2026.05.15). No default: when unset it is inferred from the primary target. A calendar-shaped version (YYYY.MM, YYYY.MM.DD or YYYY.M.D) is calver; otherwise a pep621 or python_version target is pep440, and any other target is semver. A version_groups entry overrides this global value. rrt bump --scheme and the MCP rrt_bump scheme parameter override both for one run."
+    },
+    "changelog_paths": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Git pathspecs limiting generated changelog entries to commits touching this unit's own files. Empty means no path filtering. Set per version group in multi-group repositories."
+    },
     "lock_command": {
       "type": "array",
       "items": {
@@ -67,6 +104,41 @@
       },
       "description": "Map extra commit types to changelog sections (e.g. {security = 'Fixed', ux = 'Changed'})."
     },
+    "commit_types": {
+      "type": "array",
+      "description": "Typed commit type definitions. Adds new types or overrides fields of a built-in type (feat, fix, chore, docs, refactor, test, ci, perf, style, build, deps).",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Commit type name as written in the subject (e.g. 'security')." },
+          "description": { "type": "string", "description": "Shown in hook and MCP error messages and in `rrt config`. Required for a new type." },
+          "changelog_section": {
+            "description": "Changelog section the type lands in. false keeps it out of the changelog. Custom sections render after the built-in ones and before Maintenance.",
+            "oneOf": [{ "type": "string", "minLength": 1 }, { "const": false }]
+          },
+          "changelog_required": { "type": "boolean", "description": "Whether a commit of this type must update the changelog. Default: true when the section is set and is not 'Maintenance'." },
+          "bump": { "type": "string", "enum": ["none", "patch", "minor"], "default": "patch", "description": "Bump impact for `prerelease_base = \"auto\"`. A breaking marker (`!` or BREAKING CHANGE) always means major." }
+        }
+      }
+    },
+    "branch_types": {
+      "type": "array",
+      "description": "Typed branch type definitions (`<type>/<slug>`). Adds new types or overrides fields of a built-in one.",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z][a-z0-9_-]*$", "description": "Branch type prefix (e.g. 'design')." },
+          "description": { "type": "string", "description": "Shown in hook and MCP error messages and in `rrt config`. Required for a new type." },
+          "commit_types": { "type": "array", "items": { "type": "string" }, "description": "Commit types allowed on this branch type. Empty or omitted allows any." },
+          "slug": { "type": "string", "enum": ["kebab", "any"], "default": "kebab", "description": "'kebab' validates a lowercase kebab-case slug of at most 60 characters; 'any' only requires a non-empty slug." },
+          "changelog_required": { "type": "boolean", "description": "Whether commits on this branch must stage a changelog update. Default: the policy of the commit type with the same name, else false." }
+        }
+      }
+    },
     "pin_target_missing": {
       "type": "string",
       "enum": [
@@ -74,6 +146,15 @@
         "error"
       ],
       "description": "Behavior when a pin target pattern has no match. Default: 'error'."
+    },
+    "pin_policy": {
+      "type": "string",
+      "enum": [
+        "final-only",
+        "all"
+      ],
+      "default": "final-only",
+      "description": "Which bumps move pin targets. 'final-only' (default): a pre-release or dev bump leaves pins at the last final release; final, post and calendar versions move them. 'all': every bump moves them. A pin_targets entry can override it with its own policy. rrt bump --pin-sync / --no-pin-sync and the MCP rrt_bump pin_sync parameter override both for one run."
     },
     "version_targets": {
       "type": "array",
@@ -145,7 +226,15 @@
           },
           "pattern": {
             "type": "string",
-            "description": "Regex with 3 capture groups: (prefix)(version)(suffix)."
+            "description": "Regex with 3 capture groups: (prefix)(version)(suffix). With an empty suffix group, the version suffix directly after the match (-rc.1, .dev2, +build.5) is replaced too."
+          },
+          "policy": {
+            "type": "string",
+            "enum": [
+              "final-only",
+              "all"
+            ],
+            "description": "Overrides the global pin_policy for this pin target ('final-only' or 'all')."
           }
         }
       }
@@ -185,6 +274,36 @@
               "incremental",
               "squash"
             ]
+          },
+          "tag_prefix": {
+            "type": "string",
+            "default": "v"
+          },
+          "prerelease_base": {
+            "type": "string",
+            "enum": [
+              "patch",
+              "minor",
+              "major",
+              "auto"
+            ],
+            "default": "patch",
+            "description": "Per-group override of the global prerelease_base (patch, minor, major or auto)."
+          },
+          "version_scheme": {
+            "type": "string",
+            "enum": [
+              "semver",
+              "pep440",
+              "calver"
+            ],
+            "description": "Per-group override of the global version_scheme (semver, pep440 or calver). Unset everywhere, it is inferred from the group's primary target."
+          },
+          "changelog_paths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "lock_command": {
             "type": "array",
@@ -346,6 +465,64 @@
         }
       }
     },
+    "architecture": {
+      "type": "object",
+      "description": "Declared architecture skeleton checked and scaffolded by `rrt arch`: a root package, its units, their roles and the layer order.",
+      "required": ["root"],
+      "additionalProperties": false,
+      "properties": {
+        "root": {
+          "type": "string",
+          "description": "Repo-relative path of the root package; unit paths are relative to it.",
+          "examples": ["src/mypkg"]
+        },
+        "top_level_files": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Files allowed directly under root besides unit packages and modules.",
+          "examples": [["__init__.py", "py.typed", "README.md"]]
+        },
+        "layers": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Unit names from high to low in import-linter grammar: `a | b` independent siblings, `a : b` siblings that may import each other, `(a)` optional.",
+          "examples": [["api", "model | project", "errors"]]
+        },
+        "layers_sync": {
+          "type": "string",
+          "enum": ["importlinter", "none"],
+          "default": "none",
+          "description": "`importlinter` requires a [tool.importlinter] layers contract with containers = [root module] equal to `layers`."
+        },
+        "required_files": {
+          "type": "object",
+          "description": "Required files per role, checked in every existing package unit of that role.",
+          "additionalProperties": false,
+          "properties": {
+            "door": { "type": "array", "items": { "type": "string" } },
+            "unit": { "type": "array", "items": { "type": "string" } },
+            "foundation": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "units": {
+          "type": "array",
+          "description": "Declared units. A unit is a package (default: its name) or a single module, never both.",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "description": "Unit name, used in `layers` and `--unit`." },
+              "role": { "type": "string", "enum": ["door", "unit", "foundation"], "default": "unit" },
+              "package": { "type": "string", "description": "Package directory under root (default: name)." },
+              "module": { "type": "string", "description": "Single module `<module>.py` under root instead of a package." },
+              "prefix": { "type": "string", "description": "Template variable `unit_prefix` (default: the package or module name)." },
+              "required_files": { "type": "array", "items": { "type": "string" }, "description": "Extra required files beyond the role's (package units only)." }
+            }
+          }
+        }
+      }
+    },
     "artifact_protection": {
       "type": "object",
       "description": "Cross-pipeline artifact protection policy checked by the `rrt doctor` artifact-protection lens.",
@@ -398,6 +575,116 @@
                 "description": "Why this artifact must be protected."
               }
             }
+          }
+        }
+      }
+    },
+    "git": {
+      "type": "object",
+      "description": "Git workflow settings read by `rrt git check-dirty-tree`, `rrt git land` and `rrt git commits-since`.",
+      "additionalProperties": false,
+      "properties": {
+        "generated": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Git glob pathspecs, anchored at the repository root, for files that tooling or hooks regenerate (`*` stops at `/`; `**` crosses directories). Unrelated to a version group's `generated_files`.",
+          "examples": [
+            [
+              "HANDOFF.md",
+              ".rrt/*.lock.toml",
+              "docs/**/README.md"
+            ]
+          ]
+        }
+      }
+    },
+    "tree": {
+      "type": "object",
+      "description": "Tree-board settings read by `rrt tree board`.",
+      "additionalProperties": false,
+      "properties": {
+        "gates": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Git glob pathspecs, anchored at the repository root, for areas outside the architecture root whose new files need no declaration (`*` stops at `/`; `**` crosses directories). Unrelated to the `[[tool.rrt.gates]]` check lines.",
+          "examples": [
+            [
+              "tests/**",
+              "docs/**",
+              ".github/**"
+            ]
+          ]
+        },
+        "board_strict": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail the board on violations without passing `--strict`."
+        }
+      }
+    },
+    "gates": {
+      "type": "array",
+      "description": "Check lines run by `rrt gate run`. Every line runs regardless of earlier results, and each records the exit code it is designed to produce.",
+      "items": {
+        "type": "object",
+        "required": [
+          "name",
+          "run"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Unique gate name, shown in the report and accepted as a filter by `rrt gate run NAME`."
+          },
+          "run": {
+            "description": "A string runs through `bash -o pipefail -c`; a list runs as argv with no shell.",
+            "oneOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1
+              }
+            ],
+            "examples": [
+              "uv run pytest -q tests/test_seeded.py",
+              [
+                "uv",
+                "run",
+                "pytest",
+                "-q"
+              ]
+            ]
+          },
+          "expect": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 255,
+            "default": 0,
+            "description": "Exit code this line is designed to produce. Use a non-zero value for a deliberately-red check."
+          },
+          "timeout": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "Optional per-line timeout in seconds. A timed-out line fails its verdict.",
+            "examples": [
+              600
+            ]
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional human-readable note shown in dry-run output."
           }
         }
       }

@@ -9,14 +9,27 @@ description: "Generated command reference for the Version & Release command grou
 
 {/* rrt:auto:start:toc */}
 - [`rrt bump`](#rrt-bump)
-  - [Version target configuration reference](#version-target-configuration-reference)
-- [`rrt changelog`](#rrt-changelog)
   - [Overview](#overview)
+  - [Pre-release base](#pre-release-base)
+  - [Version scheme](#version-scheme)
+  - [Pin policy](#pin-policy)
+  - [What the command updates](#what-the-command-updates)
+  - [Release workflow](#release-workflow)
+  - [Changelog behavior](#changelog-behavior)
+  - [State locks](#state-locks)
+  - [Safety notes](#safety-notes)
+  - [Examples](#examples)
+  - [Version target configuration reference](#version-target-configuration-reference)
+  - [Caveats](#caveats)
+  - [Related docs](#related-docs)
+- [`rrt changelog`](#rrt-changelog)
+  - [Overview](#overview-1)
   - [Responsibilities](#responsibilities)
   - [Subcommands](#subcommands)
   - [Behavior](#behavior)
-  - [Examples](#examples)
-  - [Related Docs](#related-docs)
+  - [Examples](#examples-1)
+  - [Caveats](#caveats-1)
+  - [Related docs](#related-docs-1)
   - [`rrt changelog compare`](#rrt-changelog-compare)
   - [`rrt changelog lint`](#rrt-changelog-lint)
 - [`rrt ci-version`](#rrt-ci-version)
@@ -25,44 +38,193 @@ description: "Generated command reference for the Version & Release command grou
   - [`rrt ci-version apply`](#rrt-ci-version-apply)
   - [`rrt ci-version sync`](#rrt-ci-version-sync)
 - [`rrt release`](#rrt-release)
-  - [Overview](#overview-1)
+  - [Overview](#overview-2)
   - [What it checks](#what-it-checks)
   - [Output and severity](#output-and-severity)
   - [Config discovery behavior](#config-discovery-behavior)
-  - [Examples](#examples-1)
-  - [Related docs](#related-docs-1)
+  - [Examples](#examples-2)
   - [`rrt doctor` vs `rrt release check`](#rrt-doctor-vs-rrt-release-check)
   - [Common failures](#common-failures)
   - [Hook usage](#hook-usage)
+  - [Caveats](#caveats-2)
+  - [Related docs](#related-docs-2)
   - [`rrt release check`](#rrt-release-check)
   - [`rrt release notes`](#rrt-release-notes)
   - [`rrt release repair`](#rrt-release-repair)
 - [`rrt sync`](#rrt-sync)
+  - [Overview](#overview-3)
   - [Configuration](#configuration)
   - [Supported providers](#supported-providers)
-  - [Basic usage](#basic-usage)
+  - [Examples](#examples-3)
   - [Mirror-orchestration mode](#mirror-orchestration-mode)
   - [CI mirror loop](#ci-mirror-loop)
   - [Hook](#hook)
+  - [Caveats](#caveats-3)
+  - [Related docs](#related-docs-3)
 - [`rrt tag`](#rrt-tag)
-  - [Overview](#overview-2)
+  - [Overview](#overview-4)
   - [Responsibilities](#responsibilities-1)
   - [Tag Format](#tag-format)
   - [Behavior](#behavior-1)
-  - [Examples](#examples-2)
-  - [Caveats](#caveats)
+  - [Examples](#examples-4)
+  - [Caveats](#caveats-4)
+  - [Related docs](#related-docs-4)
   - [`rrt tag create`](#rrt-tag-create)
   - [`rrt tag check`](#rrt-tag-check)
 - [`rrt workspace`](#rrt-workspace)
-  - [Overview](#overview-3)
+  - [Overview](#overview-5)
   - [When to use this](#when-to-use-this)
   - [What it does](#what-it-does)
-  - [Safety notes](#safety-notes)
-  - [Examples](#examples-3)
+  - [Safety notes](#safety-notes-1)
+  - [Examples](#examples-5)
+  - [Caveats](#caveats-5)
+  - [Related docs](#related-docs-5)
   - [`rrt workspace bump`](#rrt-workspace-bump)
 {/* rrt:auto:end:toc */}
 
 ## `rrt bump`
+
+Bump a release version and prepare the associated release branch.
+
+### Overview
+
+This command reads the active ``[tool.rrt]`` configuration, computes a new
+version, updates configured files, and creates the release branch named by the
+selected version group.
+
+The bump value may be one of:
+
+* ``major``, ``minor``, or ``patch`` to increment the current version
+* ``alpha``, ``beta``, or ``rc`` to start or advance a pre-release channel
+* ``release`` to drop the pre-release suffix, or ``pre-release`` to advance it
+* ``calver`` to move to today's calendar version
+* an explicit version string such as ``2.1.0``
+
+### Pre-release base
+
+Starting ``alpha``, ``beta`` or ``rc`` from a final version targets the next
+patch by default. So ``rrt bump rc`` turns ``1.0.0`` into ``1.0.1-rc.1``.
+
+``--base LEVEL`` picks another core for one run. ``minor`` gives
+``1.1.0-rc.1`` and ``major`` gives ``2.0.0-rc.1``. The flag overrides the
+``prerelease_base`` key under ``[tool.rrt]`` or the version group. The MCP
+``rrt_bump`` tool takes the same values as ``base``, with the same default.
+
+``auto`` reads the Conventional Commits since the group's last final tag. A
+breaking change means major. A type with ``bump = "minor"`` (``feat`` by default)
+means minor, anything else means patch. Later pre-release tags never move that
+range. ``changelog_paths`` and the project's commit types apply as they do for
+changelog generation.
+
+The base is ignored once the version is already a pre-release. So ``1.0.1-rc.1``
+bumps to ``1.0.1-rc.2``, whatever ``--base`` says.
+
+### Version scheme
+
+The ``version_scheme`` key names the grammar a group's version follows. It takes
+``semver``, ``pep440`` or ``calver``, globally or per version group.
+
+Left unset, the scheme is inferred from the primary target. A calendar-shaped
+version such as ``2026.05.15`` means ``calver``. Otherwise a ``pep621`` or
+``python_version`` target means ``pep440``, and any other target means ``semver``.
+
+``--scheme SCHEME`` overrides the config for one run. The MCP ``rrt_bump`` tool
+takes the same values as ``scheme``, with the same default. An unknown value in
+config is a config error, so ``rrt bump`` exits 1.
+
+A ``calver`` scheme only accepts the ``calver`` bump kind or an explicit calendar
+version; ``major``, ``rc``, ``dev`` and the other keyword kinds are refused with a
+clear error, since they have no meaning for a calendar version.
+
+### Pin policy
+
+Pin targets are the versions users copy, such as ``uses: owner/repo@v1.2.3``. By
+default they follow final releases only. An ``rc``, ``alpha``, ``beta`` or dev bump
+leaves them untouched and prints one line saying so. The next final bump moves them.
+
+``pin_policy = "all"`` under ``[tool.rrt]`` moves pins on every bump. A single
+``[[tool.rrt.pin_targets]]`` entry can set its own ``policy``.
+
+``--pin-sync`` updates all pins for one run and ``--no-pin-sync`` updates none. The
+MCP ``rrt_bump`` tool takes the same choice as ``pin_sync``, true or false.
+
+### What the command updates
+
+Depending on the selected version group, the command can update:
+
+* version targets defined in ``[[tool.rrt.version_targets]]``
+* dependency or documentation pins configured for the group, as the pin policy allows
+* the changelog file
+* lockfiles, when the group defines a lock command
+* the ``.rrt/`` docs, drift and artifacts locks that the bump makes stale
+
+### Release workflow
+
+1. Load the repository config from ``[tool.rrt]``.
+2. Resolve the selected version group.
+3. Compute the new version from the current group version or the explicit
+   ``<bump>`` value.
+4. Update version targets and optional pin targets.
+5. Update the changelog unless ``--no-changelog`` is set.
+6. Run the configured lock and generated-asset commands unless
+   ``--no-update`` is set.
+7. Refresh the ``.rrt/`` locks the bump made stale, unless ``--no-update``
+   is set.
+8. Create the release branch and stage or commit the resulting changes.
+
+### Changelog behavior
+
+The changelog update logic supports three modes:
+
+* ``auto`` - promote ``[Unreleased]`` when it has entries, otherwise generate a
+  new section from git history
+* ``promote`` - require a non-empty ``[Unreleased]`` section and rename it to
+  the new version heading
+* ``generate`` - always generate a fresh section from the commit log
+
+When an empty ``[Unreleased]`` placeholder exists, generated content is kept
+below it so the placeholder stays at the top of the file.
+
+Generated entries are commit subjects that nobody has reviewed. The command
+therefore prints a warning with the entry count, the commit range and the reason.
+
+### State locks
+
+A bump can change files that the ``.rrt/`` docs, drift and artifacts locks
+fingerprint. Each lock that was current before the bump is regenerated and
+staged with the release.
+
+A lock that was already stale is left alone, because refreshing it would accept
+drift unrelated to the release. The command prints a warning with the fix command
+instead. A missing lock is never created.
+
+The artifacts lock is also left alone when the bump changes the ``inputs`` of a
+target. Its outputs may be out of date, so run ``rrt artifacts --regenerate``.
+
+### Safety notes
+
+* The working tree must be clean unless ``--dry-run`` is used.
+* Existing release branches are refused unless ``--force`` is set.
+* An explicit ``<bump>`` version that is not strictly newer than the current one
+  (RRT-VER-1 I5) is refused unless ``--force`` is set -- ``--force`` also allows
+  this downgrade or no-op bump, alongside its existing release-branch-reset
+  meaning. A keyword kind (``major``, ``rc``, ``dev``, ...) always computes a
+  strictly newer version on its own, so this check never applies to one.
+* ``--no-commit`` leaves the branch created with staged changes only.
+* ``--dry-run`` previews the planned file edits and git actions without writing
+  to disk.
+
+### Examples
+
+* ``rrt bump patch``
+* ``rrt bump minor --dry-run``
+* ``rrt bump 2.1.0 --no-changelog --no-commit``
+* ``rrt bump major --base-branch develop``
+* ``rrt bump rc --dry-run``
+* ``rrt bump rc --pin-sync --dry-run``
+* ``rrt bump rc --base minor --dry-run``
+* ``rrt bump beta --base auto``
+* ``rrt bump calver --scheme calver --dry-run``
 
 ### Version target configuration reference
 
@@ -131,6 +293,122 @@ the expected pattern, or when a pin target is intentionally optional.
 `pin_target_missing` applies to `rrt bump` only; `rrt release check` always
 reports missing pin target matches as warnings regardless of this setting.
 
+#### `pin_policy`
+
+Decides which bumps move the versions matched by `[[tool.rrt.pin_targets]]`:
+
+| Value | Final or post release | Pre-release or dev |
+|---|---|---|
+| `"final-only"` *(default)* | Pins move | Pins stay at the last final release |
+| `"all"` | Pins move | Pins move |
+
+Calendar versions always count as final. A pin target can set its own `policy`,
+which wins over the global value:
+
+```toml
+[tool.rrt]
+pin_policy = "final-only"
+
+[[tool.rrt.pin_targets]]
+path = "deploy/staging.yml"
+pattern = '(ghcr.io/me/app:)(\d+\.\d+\.\d+)()'
+policy = "all"   # this file tracks every build
+```
+
+Override it for one run on either surface:
+
+```bash
+rrt bump rc --pin-sync        # CLI: update every pin
+rrt bump minor --no-pin-sync  # CLI: update none
+```
+
+```python
+rrt_bump(level="rc", pin_sync=True)      # MCP: update every pin
+rrt_bump(level="minor", pin_sync=False)  # MCP: update none
+```
+
+A pattern may capture just `X.Y.Z` with an empty third group. rrt then also
+replaces the version suffix that directly follows, such as `-rc.1`, `.dev2` or
+`+build.5`. This also repairs pins like `v1.19.0-rc.2-rc.1` that older versions
+wrote. Text such as the dot in `v1.2.3.` or the word in `v1.2.3-and` stays.
+
+#### `prerelease_base`
+
+Picks the core an `alpha`, `beta` or `rc` bump targets when the current
+version is final:
+
+| Value | `1.0.0` + `rc` | Behavior |
+|---|---|---|
+| `"patch"` *(default)* | `1.0.1-rc.1` | Next patch, like npm and Poetry |
+| `"minor"` | `1.1.0-rc.1` | Next minor |
+| `"major"` | `2.0.0-rc.1` | Next major |
+| `"auto"` | any of the above | Level from Conventional Commits since the last final tag |
+
+`auto` scans the commits after the group's last final tag. A breaking change
+means major, a `feat` means minor, and anything else means patch. Pre-release
+tags such as `v1.0.1-rc.1` never move that range.
+
+```toml
+[tool.rrt]
+prerelease_base = "minor"
+
+[[tool.rrt.version_groups]]
+name = "sdk"
+prerelease_base = "auto"   # this group's own value wins over the global one
+```
+
+Override it for one run on either surface. Both take the same values and
+share the same default:
+
+```bash
+rrt bump rc --base major           # CLI: 1.0.0 -> 2.0.0-rc.1
+```
+
+```python
+rrt_bump(level="rc", base="major")  # MCP: same result as the CLI
+```
+
+The base only applies when a channel starts from a final version. Inside a
+channel the core stays put: `1.0.1-rc.1` bumps to `1.0.1-rc.2`. Switching
+channel keeps it too, so `1.0.1-beta.2` bumps to `1.0.1-rc.1`.
+
+#### `version_scheme`
+
+Names the grammar a group's version is read, bumped and written in:
+
+| Value | Example | Grammar |
+|---|---|---|
+| `"semver"` | `1.2.3-rc.1` | Semantic Versioning 2.0 |
+| `"pep440"` | `1.2.3rc1` | Python PEP 440 spellings |
+| `"calver"` | `2026.05.15` | Calendar versions (`YYYY.MM`, `YYYY.MM.DD`, `YYYY.M.D`) |
+
+There is no default. When the key is unset, the scheme is inferred from the
+group's primary target:
+
+1. A calendar-shaped version, such as `2026.05.15`, means `calver`.
+2. Otherwise a `pep621` or `python_version` target means `pep440`.
+3. Any other target means `semver`.
+
+```toml
+[tool.rrt]
+version_scheme = "pep440"
+
+[[tool.rrt.version_groups]]
+name = "web"
+version_scheme = "semver"   # this group's own value wins over the global one
+```
+
+Any other value, including a different case such as `"SemVer"`, is a config
+error. Override it for one run on either surface, with the same values:
+
+```bash
+rrt bump patch --scheme pep440     # CLI
+```
+
+```python
+rrt_bump(level="patch", scheme="pep440")  # MCP: same values as the CLI
+```
+
 #### `version_groups` — per-component versioning
 
 `version_groups` lets a single repository maintain multiple independently
@@ -151,6 +429,8 @@ changelog_file = "backend/CHANGELOG.md"
 name = "sdk"
 release_branch = "release/sdk/v{version}"
 changelog_file = "sdk/CHANGELOG.md"
+tag_prefix = "sdk-v"
+changelog_paths = ["sdk/"]
 
   [[tool.rrt.version_groups.version_targets]]
   path = "sdk/package.json"
@@ -158,8 +438,29 @@ changelog_file = "sdk/CHANGELOG.md"
 ```
 
 Each group supports: `release_branch`, `changelog_file`,
-`changelog_workflow`, `lock_command`, `generated_files`,
-`version_targets`, and `pin_targets`.
+`changelog_workflow`, `tag_prefix`, `prerelease_base`, `version_scheme`,
+`changelog_paths`, `lock_command`, `generated_files`, `version_targets`, and
+`pin_targets`.
+
+`prerelease_base` (default `"patch"`) picks the core an `alpha`, `beta` or
+`rc` bump targets from a final version; see `prerelease_base` above. A
+group's own value wins over the `[tool.rrt]` one.
+
+`version_scheme` (no default) names the group's version grammar: `semver`,
+`pep440` or `calver`. Unset, it is inferred from the group's primary target;
+see `version_scheme` above. A group's own value wins over the `[tool.rrt]` one.
+
+`tag_prefix` (default `"v"`) names the group's release tags. It is the
+default for `rrt tag create --prefix` / `rrt tag check --prefix`, and it is
+what anchors a generated changelog section to the group's *own* latest tag —
+without it, a repository holding both `v*` and `sdk-v*` tags would start
+every group's range at whichever tag sorts first overall. A `{group}` token
+in the prefix renders to the group name, so `"{group}-v"` means `sdk-v` here.
+The latest tag is chosen by version precedence: `v1.0.0` outranks
+`v1.0.0-rc.2`, and non-version tags such as `vnext` are ignored.
+
+`changelog_paths` optionally restricts generated entries to commits touching
+the group's own files, so one group's section cannot pick up another's work.
 
 Bump a specific group:
 
@@ -184,6 +485,34 @@ groups, set `default_group_name` to select the default:
 default_group_name = "backend"
 ```
 
+### Caveats
+
+A `kind='pattern'` regex must have exactly one capture group. The legacy
+bare-pattern form still works but needs three groups instead, and the two
+styles cannot be mixed on the same target.
+
+`pin_target_missing` only changes `rrt bump` behavior. `rrt release check`
+always reports a missing pin match as a warning, regardless of this
+setting.
+
+Only known suffixes are recognised after an `X.Y.Z` pin: `alpha`, `beta`, `rc`,
+`a`, `b`, `pre`, `dev`, `post` and `+build`. A custom label such as `-nightly`
+stays in place, so capture it in group 2 of the pattern.
+
+`--base` is now a flag of its own that sets the pre-release base. It no longer
+abbreviates `--base-branch`, so spell out `--base-branch` to pick the branch.
+An `auto` base reads git history, so it needs the group's release tags locally.
+
+With more than one `version_group` configured, `--group` becomes required
+unless `default_group_name` names a default. Bumping several groups in one
+invocation still creates one release branch and one commit per group.
+
+### Related docs
+
+- [Version release](/repo-release-tools/commands/version-release/)
+- [rrt CLI](/repo-release-tools/commands/rrt-cli/)
+- [Repo health](/repo-release-tools/commands/repo-health/)
+
 ```text
 Usage:  rrt bump [OPTIONS] <bump>
 
@@ -201,10 +530,20 @@ Options
   --calver-scheme SCHEME  CalVer scheme to use when bump=calver (YYYY.MM | YYYY.MM.DD | YYYY.M.D).
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Pre-release
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  --base LEVEL            Core level for starting alpha|beta|rc from a final version (patch | minor | major | auto). Overrides [tool.rrt] prerelease_base.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Version scheme
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  --scheme SCHEME         Version grammar to read, bump and write in (semver | pep440 | calver). Overrides [tool.rrt] version_scheme.
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Release control
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   --dry-run               Preview without writing to disk.
-  --force                 Reset the release branch if it already exists.
+  --force                 Reset the release branch if it already exists, and allow an explicit <bump> version that is not strictly newer than the current one.
   --no-commit             Skip the git commit step.
   --no-verify             Pass --no-verify to git commit (bypass pre-commit hooks).
 
@@ -212,8 +551,9 @@ Release control
 Content
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   --no-changelog          Do not update the changelog file.
-  --no-pin-sync           Skip dependency pin synchronisation.
-  --no-update             Skip lockfile and generated-asset refresh steps.
+  --pin-sync              Update every pin target, even on a pre-release. Overrides [tool.rrt] pin_policy.
+  --no-pin-sync           Leave every pin target untouched. Overrides [tool.rrt] pin_policy.
+  --no-update             Skip lockfile, generated-asset and .rrt lock refresh steps.
   --include-maintenance   Include maintenance commits in changelog.
   --changelog-mode MODE   How to write changelog entries (auto | promote | generate).
 
@@ -231,6 +571,7 @@ Examples
   $ rrt bump 2.1.0 --no-changelog --no-commit
   $ rrt bump major --base-branch develop
   $ rrt bump release --dry-run
+  $ rrt bump rc --base minor --dry-run
   $ rrt bump patch --group self-assess,cupertino,confab
 ```
 
@@ -279,11 +620,18 @@ parsing, comparison, and linting of changelog data.
 - `rrt changelog lint --release v1.5.0 --no-fail`
 - `rrt changelog compare v1.0.0 v2.0.0 --format json`
 
-### Related Docs
+### Caveats
 
-- [Changelog Comparison](changelog_compare.py)
-- [Changelog Linting](changelog_lint.py)
-- [rrt bump](bump.py)
+Both subcommands require a changelog file discoverable from the active
+`[tool.rrt]` configuration. Format detection depends on the file extension,
+so a misnamed file is parsed with the wrong rules. This group only
+dispatches; `compare` and `lint` carry their own additional caveats.
+
+### Related docs
+
+- [Version release](/repo-release-tools/commands/version-release/)
+- [rrt CLI](/repo-release-tools/commands/rrt-cli/)
+- [Hooks](/repo-release-tools/commands/hooks/)
 
 ```text
 Usage:  rrt changelog [OPTIONS] <changelog_command>
@@ -358,45 +706,49 @@ Compute and apply CI release versions from ``[tool.rrt]`` config.
 
 #### Overview
 
-The ``rrt ci-version`` command family centralizes deterministic version
-computation and safe application for CI and release automation. It reads the
-repository's ``[tool.rrt]`` configuration, discovers version targets and group
-defaults, and uses the current CI environment (or explicit CLI overrides) to
-produce machine-friendly version identifiers suitable for downstream CI
-targets and release workflows.
+The ``rrt ci-version`` command family computes deterministic CI versions and
+applies them safely. It reads the repository's ``[tool.rrt]`` configuration to
+discover version targets and group defaults. It combines the current CI
+environment, or explicit CLI overrides, with configured rules to produce
+machine-friendly version identifiers. Use it in CI pipelines and release
+workflows that need a computed pre-release version.
 
 Subcommands:
 
-- ``compute`` — deterministically compute the version for this run and emit a
-    single raw line for scripting and capture.
-- ``apply`` — update configured targets that declare a ``ci_format``,
-    transforming values when needed (for example converting PEP 440 dev
-    releases into Cargo-compatible prerelease identifiers).
-- ``sync`` — compute then apply the published version in one operation; both
-    ``apply`` and ``sync`` support ``--dry-run`` for safe previews.
+- ``compute`` — print a single version line for scripting and capture.
+- ``apply`` — write an explicit version string to every target that declares
+    a ``ci_format``, converting the value when the target format requires it.
+- ``sync`` — compute then apply the version in one step. Both ``apply`` and
+    ``sync`` support ``--dry-run`` for safe previews.
 
-Version rules (summary):
+#### Examples
 
-- Tag builds (``refs/tags/v*``) yield the tag name with the leading ``v``
-    removed.
-- Mainline (`refs/heads/main`) builds produce a PEP 440 dev release using
-    ``{base}.dev{GITHUB_RUN_ID}{GITHUB_RUN_ATTEMPT:02d}``.
-- Other refs return the configured base version unchanged. CLI flags such as
-    ``--ref``, ``--run-id``, or ``--base`` override environment-derived values.
+```bash
+rrt ci-version compute
+rrt ci-version compute --base 1.2.3 --ref refs/heads/main --run-id 42 --run-attempt 3
+rrt ci-version apply 1.2.3.dev42 --group backend --dry-run
+rrt ci-version sync --dry-run
+```
 
-Output formats & safety:
+#### Caveats
 
-- Supported target formats: ``pep440`` and ``semver_pre`` (the latter maps
-    PEP 440 dev suffixes to SemVer prerelease tokens).
-- The command validates conversions and fails fast on incompatible inputs to
-    avoid writing invalid CI data.
-- ``compute`` is machine-friendly (single-line stdout); ``apply``/``sync`` are
-    human-friendly with progress, dry-run previews, and explicit error messages.
+Version rules are fixed and not user-configurable. Tag builds
+(``refs/tags/v*``) yield the tag name with the leading ``v`` removed. Builds
+on ``refs/heads/main`` produce a PEP 440 dev release using
+``{base}.dev{GITHUB_RUN_ID}{GITHUB_RUN_ATTEMPT:02d}``. Any other ref returns
+the configured base version unchanged.
 
-Examples::
+Only ``pep440`` and ``semver_pre`` target formats are supported. Converting to
+``semver_pre`` only works for versions ending in ``.dev<digits>``; other
+suffixes fail fast instead of writing an invalid Cargo SemVer string. ``apply``
+needs at least one version target with ``ci_format`` configured in the
+selected group, or it exits with an error and writes nothing.
 
-        rrt ci-version compute
-        rrt ci-version apply 1.2.3.dev42 --group backend --dry-run
+#### Related docs
+
+- `/repo-release-tools/commands/version-release/`
+- `/repo-release-tools/commands/ci-automation/`
+- `/repo-release-tools/action/`
 
 ```text
 Usage:  rrt ci-version [OPTIONS] <ci_version_cmd>
@@ -526,7 +878,7 @@ For each resolved version group, the command checks:
 - version target values can be read
 - pin target patterns compile as regular expressions
 - pin target files contain at least one match
-- pin target captured versions match the group's canonical version
+- every pinned version, suffix included, matches the group's canonical version
 - the group changelog file exists
 
 It also checks any global pin targets, deduplicating repeated path/pattern
@@ -540,9 +892,13 @@ the end.
 - missing targets and missing changelog files are errors
 - unreadable version content is reported as a warning
 - pin patterns that compile but do not match are reported as a warning
-- pin patterns that match but capture a stale version (drift from the
-  group's canonical version) are reported as a warning
+- pins that hold a stale or corrupted version (drift from the group's
+  canonical version) are reported as a warning
 - valid matches and readable targets are reported as OK
+
+While the canonical version is a pre-release, pins with the default policy
+`final-only` may stay at an older final release. A pin at another pre-release, or
+at a newer final, is still drift.
 
 ### Config discovery behavior
 
@@ -566,13 +922,6 @@ from there.
 
 Version targets may also point at Go, Rust, or .NET-style version files when
 you need to keep multiple language surfaces aligned.
-
-### Related docs
-
-- [rrt doctor](/repo-release-tools/commands/doctor/)
-- [rrt eol (CLI)](/repo-release-tools/commands/rrt-cli/)
-- [pre-commit / lefthook](/repo-release-tools/commands/hooks/)
-- [GitHub Action](/repo-release-tools/action/)
 
 ### `rrt doctor` vs `rrt release check`
 
@@ -604,7 +953,7 @@ Error: pin target pattern has no matches in 'docs/conf.py'
 ```
 Warning: docs/README.md drift: pin has '0.15.17', expected '0.15.18'
 ```
-→ The pin pattern matched, but the captured version is stale — the file
+→ The pin pattern matched, but the pinned version is stale — the file
 was not updated on the last release. Run `rrt bump` to refresh pin targets,
 or check for a release step that skipped this file.
 
@@ -622,6 +971,23 @@ rrt release check
 # Or via pre-commit (manual stage):
 pre-commit run rrt-release-check --hook-stage manual
 ```
+
+### Caveats
+
+The check only covers targets reachable from `[tool.rrt]`. A version string
+maintained outside any configured target or pin is invisible to it.
+
+Pin target drift and missing matches are always reported as warnings, not
+errors, regardless of the `pin_target_missing` setting that governs
+`rrt bump`. A clean `rrt release check` run can still hide a stale or
+missing pin.
+
+### Related docs
+
+- [rrt doctor](/repo-release-tools/commands/doctor/)
+- [rrt eol (CLI)](/repo-release-tools/commands/rrt-cli/)
+- [pre-commit / lefthook](/repo-release-tools/commands/hooks/)
+- [GitHub Action](/repo-release-tools/action/)
 
 ```text
 Usage:  rrt release [OPTIONS] <release_command>
@@ -730,6 +1096,20 @@ Examples
 
 ## `rrt sync`
 
+`rrt sync` — discover newer upstream releases for the tracked package.
+
+### Overview
+
+Reads the current project version from the configured version group.
+Fetches all released versions from the configured upstream registry
+(PyPI, npm, NuGet, crates.io, or Packagist). It prints versions that are
+strictly newer than the current one. Output is one version per line by
+default, or a JSON array with `--json`.
+
+With `--bump`, the command shifts to mirror-orchestration mode. For each
+newer version, in ascending order, it applies version targets and
+optionally commits and tags the result.
+
 ### Configuration
 
 `rrt sync` reads upstream version information using the `[tool.rrt.upstream]`
@@ -757,7 +1137,7 @@ replaced with the new version string and used as the git commit message when
 | crates.io | `crates` | Rust crate registry; requires a `User-Agent` header — handled internally |
 | Packagist | `packagist` | PHP package registry; `package` must be in `vendor/name` form |
 
-### Basic usage
+### Examples
 
 ```bash
 # List newer versions one per line (default)
@@ -817,6 +1197,22 @@ repos:
 ```bash
 pre-commit run rrt-sync --hook-stage manual
 ```
+
+### Caveats
+
+`rrt sync` skips upstream versions it cannot parse as semver or PEP 440.
+These are silently ignored rather than reported. "Newer" and "ascending"
+follow SemVer 2.0 precedence, so `1.0.0-rc.10` comes after `1.0.0-rc.2`.
+A PEP 440 spelling orders like its SemVer twin, so `1.0.0rc1` equals `1.0.0-rc.1`.
+A post release such as `1.0.0.post1` sorts after `1.0.0`.
+`--bump` applies newer versions strictly in ascending order. It stops at
+the first failed tag creation. The command requires `[tool.rrt.upstream].package` to be
+configured. Without it, `rrt sync` exits with an error.
+
+### Related docs
+
+- [rrt bump](/repo-release-tools/commands/version-release/)
+- [pre-commit / lefthook hooks](/repo-release-tools/commands/hooks/)
 
 ```text
 Usage:  rrt sync [OPTIONS]
@@ -881,7 +1277,10 @@ CI pipelines, helping to maintain a clean and reliable release record.
 By default, tags are created with a `v` prefix (e.g., `v1.2.3`) as is standard
 for many version control and release automation tools.
 
-- The prefix can be customized using `--prefix <string>`.
+- The prefix comes from the resolved group's `tag_prefix` setting, which is
+  itself `v` unless configured. Setting it per group (e.g. `sdk-v`) is what
+  lets `rrt bump` anchor that group's changelog range to its own tags.
+- The prefix can be overridden for one invocation using `--prefix <string>`.
 - The prefix can be removed entirely using `--prefix ""`.
 - Tag names are derived directly from the current version read from the
   active `[tool.rrt]` configuration group.
@@ -915,6 +1314,11 @@ for many version control and release automation tools.
 - The `check --strict` mode is recommended for CI pipelines to ensure that a
   tag was correctly created before a release proceeds.
 
+### Related docs
+
+- [Generated CLI reference](/repo-release-tools/commands/rrt-cli/) — full command surface
+- [Version & release commands](/repo-release-tools/commands/version-release/) — bump, changelog, ci-version, release, tag, workspace, sync
+
 ```text
 Usage:  rrt tag [OPTIONS] <tag_command>
 
@@ -947,7 +1351,7 @@ Arguments
 Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   -h, --help       Show this message and exit.
-  --prefix PREFIX  Tag prefix (default: 'v'). Pass empty string for no prefix. Include the '{group}' token to render each group's name when --group lists multiple groups (e.g. '{group}-v').
+  --prefix PREFIX  Tag prefix. Defaults to the group's configured 'tag_prefix' (itself 'v' unless set). Pass empty string for no prefix. Include the '{group}' token to render each group's name when --group lists multiple groups (e.g. '{group}-v').
   --message MSG    Annotation message. Defaults to 'Release <tag>'.
   --push           Push the tag to origin after creating it.
   --force          Delete and recreate the tag if it already exists.
@@ -981,7 +1385,7 @@ Arguments
 Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   -h, --help       Show this message and exit.
-  --prefix PREFIX  Expected tag prefix (default: 'v'). Include the '{group}' token to render each group's name when --group lists multiple groups (e.g. '{group}-v').
+  --prefix PREFIX  Expected tag prefix. Defaults to the group's configured 'tag_prefix' (itself 'v' unless set). Include the '{group}' token to render each group's name when --group lists multiple groups (e.g. '{group}-v').
   --strict         Fail if the expected tag for the current version is missing.
   --group GROUP    Version group to read when multiple groups are configured. Pass a comma-separated list (e.g. 'a,b,c') to check several groups in one invocation; --prefix must then include the '{group}' token.
 
@@ -1019,6 +1423,12 @@ a Go CLI tool) that are always released together at the same version.
 1. Resolve each package path from ``--packages``.
 2. Load each package's rrt config and read its current version.
 3. Compute the new version using the same bump logic as ``rrt bump``.
+   Keyword kinds are ``major``, ``minor``, ``patch``, ``release``,
+   ``pre-release``, ``alpha``, ``beta``, ``rc`` and ``calver``.
+   Starting ``alpha``, ``beta`` or ``rc`` from a final version targets the
+   next patch unless the package sets ``prerelease_base``. ``--base LEVEL``
+   overrides that for every package. ``auto`` reads each package's own
+   Conventional Commits since its last final tag.
 4. For each package: update version targets and, unless ``--no-changelog``,
    the changelog.
 5. Report every file write to stdout (or preview them with ``--dry-run``).
@@ -1026,6 +1436,8 @@ a Go CLI tool) that are always released together at the same version.
 ### Safety notes
 
 * All package configs must exist and be valid before any file is written.
+* Every package's new version is computed before any file is written.
+  An impossible bump for any package aborts the run with exit code 1.
 * ``--dry-run`` previews all planned writes without touching any file.
 
 ### Examples
@@ -1034,7 +1446,39 @@ a Go CLI tool) that are always released together at the same version.
 rrt workspace bump minor --packages api,sdk,docs
 rrt workspace bump 2.0.0 --packages ./packages/api,./packages/sdk
 rrt workspace bump patch --dry-run --packages api,sdk
+rrt workspace bump release --packages api,sdk
+rrt workspace bump rc --base minor --packages api,sdk
 ```
+
+### Caveats
+
+Every package needs its own loadable `[tool.rrt]` configuration. A missing
+or invalid config in any package aborts the whole run before any file is
+written.
+
+An impossible bump for any package also aborts before any write. Examples
+are `pre-release` on a stable version or `release` on a final version. The
+error line names the package and the reason.
+
+`release` drops the pre-release suffix, so `1.2.0-rc.1` becomes `1.2.0`.
+
+`--base` only matters when a channel starts from a final version. A package
+already on a pre-release keeps its core, so `1.0.1-rc.1` becomes `1.0.1-rc.2`.
+`--base` is its own flag and is not an abbreviation of any other option.
+
+Config loading is validated up front, but the actual writes still happen
+package by package. Each package's own version-target write is atomic, yet
+if a later package fails mid-run, earlier packages keep their already
+applied changes. There is no cross-package rollback.
+
+Changelog promotion is skipped per package when that package has no
+`[Unreleased]` section or the section has no entries. Use `--no-changelog`
+to skip it everywhere.
+
+### Related docs
+
+- [Version release](/repo-release-tools/commands/version-release/)
+- [rrt CLI](/repo-release-tools/commands/rrt-cli/)
 
 ```text
 Usage:  rrt workspace [OPTIONS] <workspace_command>
@@ -1064,13 +1508,14 @@ Apply the same version bump to every package listed in --packages.
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Arguments
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
-  <bump>            major | minor | patch | pre-release | calver | <version>
+  <bump>            major | minor | patch | release | pre-release | alpha | beta | rc | calver | <version>
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Options
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
   -h, --help        Show this message and exit.
   --packages PATHS  Comma-separated list of package directories to bump.
+  --base LEVEL      Core level for starting alpha|beta|rc from a final version (patch | minor | major | auto). Overrides [tool.rrt] prerelease_base.
   --dry-run         Preview without writing to disk.
   --no-changelog    Skip changelog updates.
 
@@ -1080,4 +1525,6 @@ Examples
   $ rrt workspace bump minor --packages api,sdk,docs
   $ rrt workspace bump 2.0.0 --packages ./packages/api,./packages/sdk
   $ rrt workspace bump patch --dry-run --packages api,sdk
+  $ rrt workspace bump release --packages api,sdk
+  $ rrt workspace bump rc --base minor --packages api,sdk
 ```

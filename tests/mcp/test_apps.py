@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,37 @@ from repo_release_tools.mcp.apps import (
 )
 
 pytestmark = pytest.mark.mcp
+
+SCHEMA2_TREE: dict[str, Any] = {
+    "meta": {"schema": 2},
+    "snapshot": {"paths": ["a/b.py", "c.py"]},
+}
+LEGACY_TREE: dict[str, Any] = {
+    "snapshot": {"tree_hash": "deadbeef12345678", "entry_count": 42, "updated_at": "2024-01-01"}
+}
+
+
+def _schema2_hash() -> str:
+    from repo_release_tools.state import tree_lock_summary
+
+    return str(tree_lock_summary(SCHEMA2_TREE)["tree_hash"])
+
+
+def _render_with_tree(tool: str, tmp_path: Path, tree: dict[str, Any]) -> str:
+    """Render dashboard *tool* with *tree* as the only lock and return its JSON text."""
+    ctx = _ctx(tmp_path)
+    fake_proc = MagicMock(stdout="src/a.py\nsrc/b.py\nsrc/c.py\n")
+    with (
+        patch(
+            "repo_release_tools.state.read_lock",
+            side_effect=lambda p: tree if "tree.lock" in str(p) else {},
+        ),
+        patch("subprocess.run", return_value=fake_proc),
+    ):
+        result = _registered(tmp_path)[tool](ctx)
+    assert isinstance(result, PrefabApp)
+    return json.dumps(result.to_json())
+
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -472,6 +504,26 @@ def test_rrt_init_run_timeout(tmp_path: Path) -> None:
     proc.wait.assert_awaited_once()
 
 
+def test_rrt_init_run_timeout_when_process_already_exited(tmp_path: Path) -> None:
+    """The process exits exactly at the timeout, so ``kill`` finds nothing (issue #212)."""
+    tools = _registered(tmp_path)
+    ctx = _ctx(tmp_path)
+    proc = AsyncMock()
+    proc.communicate = MagicMock()
+    proc.kill = MagicMock(side_effect=ProcessLookupError)
+
+    async def _run() -> str:
+        with (
+            patch("asyncio.create_subprocess_exec", AsyncMock(return_value=proc)),
+            patch("asyncio.wait_for", AsyncMock(side_effect=TimeoutError)),
+        ):
+            return await tools["rrt_init_run"](ctx)
+
+    assert asyncio.run(_run()) == "[error]: rrt init timed out after 20 seconds"
+    proc.kill.assert_called_once()
+    proc.wait.assert_awaited_once()
+
+
 # ── rrt_locks_overview ────────────────────────────────────────────────────────
 
 
@@ -526,3 +578,25 @@ def test_locks_overview_warning_only(tmp_path: Path) -> None:
     ):
         result = tools["rrt_locks_overview"](ctx)
     assert isinstance(result, PrefabApp)
+
+
+# ── tree summary rendering ───────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "tool", ["rrt_health_dashboard", "rrt_tree_dashboard", "rrt_locks_overview"]
+)
+def test_dashboards_render_schema2_tree_count_and_hash(tmp_path: Path, tool: str) -> None:
+    rendered = _render_with_tree(tool, tmp_path, SCHEMA2_TREE)
+    assert _schema2_hash()[:8] in rendered
+    expected = '"value": "2"' if tool == "rrt_tree_dashboard" else "2 entries"
+    assert expected in rendered
+
+
+@pytest.mark.parametrize(
+    "tool", ["rrt_health_dashboard", "rrt_tree_dashboard", "rrt_locks_overview"]
+)
+def test_dashboards_render_legacy_tree_stored_count(tmp_path: Path, tool: str) -> None:
+    rendered = _render_with_tree(tool, tmp_path, LEGACY_TREE)
+    assert "deadbeef" in rendered
+    assert "42" in rendered

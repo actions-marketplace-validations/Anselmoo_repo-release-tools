@@ -11,6 +11,13 @@ drift / tree / artifact lock inspection, branch and commit validation, config
 introspection, and interactive dashboards as MCP tools, resources, and Prefab
 UI apps.
 
+## Overview
+
+The server turns rrt's release-policy surface into MCP tools, resources, and
+prompts. Most tools return typed JSON instead of ANSI-formatted CLI output.
+Mutating tools default to `dry_run=True`. Reach for it from any MCP client
+instead of shelling out to `rrt`.
+
 ## When to use it
 
 Use the MCP server whenever a task in an rrt-configured repository touches release
@@ -26,8 +33,8 @@ Three concrete reasons to prefer it over the CLI:
 - **No shell quoting.** `rrt_validate_commit(subject=...)` takes the subject as an
   argument. Backticks, quotes, `!`, `$`, and newlines in a commit message cannot be
   mangled on the way in.
-- **Preview by default.** `rrt_bump`, `rrt_branch_new`, and `rrt_publish_snapshot` all
-  default to `dry_run=True`; `rrt_publish_snapshot` also requires `confirm=True`. On the
+- **Preview by default.** `rrt_bump`, `rrt_branch_new`, `rrt_publish_snapshot`,
+  `rrt_git_land`, `rrt_git_catch_up` and `rrt_gate_run` all default to `dry_run=True`; `rrt_publish_snapshot` also requires `confirm=True`. On the
   CLI, safety is a flag you must remember. Here it is the default and destruction is the
   opt-in. (`rrt_init_run` also defaults to `dry_run=True`, but it exists to serve the
   `rrt_init` form's submit button — an agent working from a shell gains nothing from it
@@ -158,15 +165,22 @@ for a person to look at.
 | `rrt_sync_check` | sync, inspection | Newer upstream package versions (not idempotent — network) |
 | `rrt_folder_check` | folders, inspection | Folder structure policy violations |
 | `rrt_docs_check` | docs, inspection | `.rrt/docs.lock.toml` drift status |
+| `rrt_arch_check` | architecture, inspection | Findings against `[tool.rrt.architecture]` and its baseline, each `new`, `baselined` or `stale` |
+| `rrt_tree_board` | tree, inspection | Files the branch adds, removes or renames, each with its gate, reason and the fix for a failing one; `strict` and `staged` as on `rrt tree board` |
+| `rrt_git_dirty_tree` | git, inspection | Every dirty path, each marked `generated` when it matches `[tool.rrt.git].generated` |
+| `rrt_git_commits_since` | git, inspection | Commits in `<ref>..HEAD` with `exclude` pathspecs left out; an unknown ref is an `error`, never a count of 0 |
 
 ### Agent-facing tools — mutating (default dry_run=True)
 
 | Tool | Tags | Description |
 |---|---|---|
-| `rrt_bump` | versioning | Semver bump — preview or apply |
+| `rrt_bump` | versioning | Semver bump — preview or apply; `base` picks the pre-release core like `rrt bump --base`; `scheme` names the version grammar like `rrt bump --scheme` |
 | `rrt_branch_new` | git | Create conventionally-named branch |
 | `rrt_init_run` | init, config | Run `rrt init` with selected target |
 | `rrt_publish_snapshot` | git, publishing | Force-push a single-commit snapshot of tracked content to a secondary remote; `exclude` drops specific glob patterns from the snapshot |
+| `rrt_git_land` | git, branching | Fast-forward `onto`, remove the branch's worktree and delete the branch in one call; local only, never pushes |
+| `rrt_git_catch_up` | git, branching | Merge the default branch into this branch and regenerate rrt-owned files in the merge commit; refuses conflicts rrt cannot resolve, aborting with the worktree as before; local only, never pushes |
+| `rrt_gate_run` | ci, checks | Run `[[tool.rrt.gates]]` lines; returns `exit`, `expected_exit` and `ok` per line |
 
 ### Agent-facing tools — lock-snapshot readers
 
@@ -182,7 +196,7 @@ and folder results merged in by `rrt eol --snapshot` / `rrt folder --snapshot`, 
 |---|---|---|
 | `rrt_health` | locks, inspection | `.rrt/health.lock.toml` contents |
 | `rrt_drift` | locks, inspection | `.rrt/drift.lock.toml` contents |
-| `rrt_tree` | locks, inspection | `.rrt/tree.lock.toml` contents |
+| `rrt_tree` | locks, inspection | `.rrt/tree.lock.toml` contents plus a `summary` key (schema, entry_count, tree_hash, paths) |
 | `rrt_artifacts` | locks, inspection | `.rrt/artifacts.lock.toml` contents |
 
 ---
@@ -243,7 +257,9 @@ Seven reusable prompts guide AI-assisted workflows:
 
 ---
 
-## Prompt phrasings that work
+## Examples
+
+### Prompt phrasings that work
 
 Agents route on triggers, not on capabilities. These reliably route to the MCP tools
 rather than to hand-editing or shelling out — name `rrt` explicitly, and name the
@@ -255,6 +271,12 @@ rather than to hand-editing or shelling out — name `rrt` explicitly, and name 
 
 "Use rrt to preview a minor bump — dry run — and show me every file it would touch."
 → calls rrt_bump with level="minor", dry_run=True
+
+"Use rrt to preview the first release candidate for the next minor — dry run."
+→ calls rrt_bump with level="rc", base="minor", dry_run=True
+
+"Use rrt to preview a patch bump of this PEP 440 version — dry run."
+→ calls rrt_bump with level="patch", scheme="pep440", dry_run=True
 
 "Read the Unreleased changelog with rrt before adding an entry, so you don't duplicate one."
 → calls rrt_changelog
@@ -275,3 +297,31 @@ rather than to hand-editing or shelling out — name `rrt` explicitly, and name 
 See [Get your AI agent to actually use rrt](https://github.com/Anselmoo/repo-release-tools#get-your-ai-agent-to-actually-use-rrt)
 in the README for a copyable instruction-file snippet that biases your own agent toward
 these phrasings automatically.
+
+## Caveats
+
+- The server needs the optional `[mcp]` extra. A plain install has no
+  `rrt-mcp` entry point.
+- The MCP surface does not mirror every command. Docs, TOC, `--check`, and
+  `--snapshot` operations stay on the CLI, as does every `rrt-hooks`
+  subcommand.
+- Not every tool is typed. The four lock readers and `rrt_config` return raw
+  dicts, and `rrt_init_run` returns captured text.
+- The lock readers report the last snapshot, not current state. They never run
+  the matching `--check`.
+- `rrt_sync_check` hits the network, so it is not idempotent.
+- HTTP transport refuses to start without a bearer token. Anyone who reaches
+  `--host`:`--port` with that token can invoke destructive tools.
+- `generate_prefab_ui` and `search_prefab_components` come from the
+  third-party `GenerativeUI` provider, not from rrt.
+- Prefab UI apps render only in MCP-capable clients. Headless agents should
+  call the matching agent-facing tool instead.
+
+## Related docs
+
+- [rrt CLI](/repo-release-tools/commands/rrt-cli/) for the commands with no
+  MCP tool
+- [Agent instructions](/repo-release-tools/agent-instructions/) for biasing
+  your agent toward these tools
+- [GitHub Action](/repo-release-tools/action/) for enforcing the same policy
+  in CI

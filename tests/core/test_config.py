@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -10,7 +11,12 @@ from _pytest.monkeypatch import MonkeyPatch
 from repo_release_tools.config import (
     DEFAULT_CHANGELOG,
     DEFAULT_CHANGELOG_WORKFLOW,
+    DEFAULT_PRERELEASE_BASE,
+    DEFAULT_TAG_PREFIX,
+    VALID_PRERELEASE_BASES,
+    VALID_VERSION_SCHEMES,
     DocsConfig,
+    DocsSkeletonConfig,
     EolConfig,
     EolOverride,
     MapConfig,
@@ -36,6 +42,7 @@ from repo_release_tools.config import (
     load_config,
     load_config_from_path,
     load_extra_branch_types,
+    load_extra_commit_types,
     load_or_autodetect_config,
     load_primary_remote,
     recommend_init_config,
@@ -341,6 +348,83 @@ kind = "package_json"
     assert config.resolve_group("web").changelog_workflow == "incremental"
 
 
+def test_load_config_parses_per_group_tag_prefix_and_changelog_paths(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(
+        """\
+[tool.rrt]
+default_group = "python"
+
+[[tool.rrt.version_groups]]
+name = "python"
+
+[[tool.rrt.version_groups.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+
+[[tool.rrt.version_groups]]
+name = "web"
+tag_prefix = "web-v"
+changelog_paths = ["web/", "shared/schema.json"]
+
+[[tool.rrt.version_groups.version_targets]]
+path = "package.json"
+kind = "package_json"
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(tmp_path)
+
+    assert config.resolve_group("python").tag_prefix == DEFAULT_TAG_PREFIX
+    assert config.resolve_group("python").changelog_paths == []
+    assert config.resolve_group("web").tag_prefix == "web-v"
+    assert config.resolve_group("web").changelog_paths == ["web/", "shared/schema.json"]
+    # Default-group properties mirror the resolved group (issue #251).
+    assert config.tag_prefix == DEFAULT_TAG_PREFIX
+    assert config.changelog_paths == []
+
+
+def test_group_inherits_default_tag_prefix(tmp_path: Path) -> None:
+    """A repo-wide [tool.rrt] tag_prefix is inherited by groups that omit it."""
+    (tmp_path / ".rrt.toml").write_text(
+        """\
+[tool.rrt]
+tag_prefix = "rel-"
+default_group = "python"
+
+[[tool.rrt.version_groups]]
+name = "python"
+
+[[tool.rrt.version_groups.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+
+[[tool.rrt.version_groups]]
+name = "web"
+tag_prefix = ""
+
+[[tool.rrt.version_groups.version_targets]]
+path = "package.json"
+kind = "package_json"
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(tmp_path)
+
+    assert config.resolve_group("python").tag_prefix == "rel-"
+    assert config.resolve_group("web").tag_prefix == ""
+
+
+def test_load_config_defaults_tag_prefix_to_v(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(_RRT_CONFIG, encoding="utf-8")
+
+    config = load_config(tmp_path)
+
+    assert config.tag_prefix == DEFAULT_TAG_PREFIX
+    assert config.changelog_paths == []
+
+
 def test_load_config_defaults_changelog_workflow_incremental(tmp_path: Path) -> None:
     (tmp_path / ".rrt.toml").write_text(_RRT_CONFIG, encoding="utf-8")
 
@@ -501,6 +585,9 @@ rrt = \"oops\"
         ("release_branch = 1", "release_branch must be a string"),
         ("changelog_file = 1", "changelog_file must be a string"),
         ("changelog_workflow = 1", "changelog_workflow must be a string"),
+        ("tag_prefix = 1", "tag_prefix must be a string"),
+        ('changelog_paths = "sdk/"', "changelog_paths must be a list of strings"),
+        ("changelog_paths = [1]", "changelog_paths must be a list of strings"),
         ('lock_command = "uv lock"', "lock_command must be a list of strings"),
         ('generated_files = "uv.lock"', "generated_files must be a list of strings"),
         ("version_source = 1", "version_source must be a string when provided"),
@@ -997,6 +1084,115 @@ kind = "package_json"
     )
 
     assert load_extra_branch_types(tmp_path) == ("snyk", "greenkeeper")
+
+
+def test_load_extra_commit_types_returns_empty_when_no_config(tmp_path: Path) -> None:
+    assert load_extra_commit_types(tmp_path) == ()
+
+
+def test_load_extra_commit_types_returns_empty_when_no_rrt_section(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[tool.other]\n", encoding="utf-8")
+    assert load_extra_commit_types(tmp_path) == ()
+
+
+def test_load_extra_commit_types_surfaces_invalid_config_error(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(
+        """\
+[tool.rrt]
+extra_commit_types = ["Not Valid"]
+
+[[tool.rrt.version_targets]]
+path = "package.json"
+kind = "package_json"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Failed to load extra_commit_types configuration"):
+        load_extra_commit_types(tmp_path)
+
+
+def test_load_extra_commit_types_returns_configured_types(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(
+        """\
+[tool.rrt]
+extra_commit_types = ["security", "UX"]
+
+[[tool.rrt.version_targets]]
+path = "package.json"
+kind = "package_json"
+""",
+        encoding="utf-8",
+    )
+
+    assert load_extra_commit_types(tmp_path) == ("security", "ux")
+
+
+def test_load_type_registry_defaults_without_config(tmp_path: Path) -> None:
+    from repo_release_tools.config import load_type_registry
+    from repo_release_tools.conventions import TypeRegistry
+
+    assert load_type_registry(tmp_path) == TypeRegistry()
+    (tmp_path / "pyproject.toml").write_text("[tool.other]\n", encoding="utf-8")
+    assert load_type_registry(tmp_path) == TypeRegistry()
+
+
+def test_load_type_registry_reads_typed_tables(tmp_path: Path) -> None:
+    from repo_release_tools.config import load_type_registry
+
+    (tmp_path / ".rrt.toml").write_text(
+        """\
+[tool.rrt]
+extra_commit_types = ["security"]
+extra_branch_types = ["snyk"]
+extra_section_map = { security = "Security" }
+
+[[tool.rrt.commit_types]]
+name = "ux"
+description = "UX polish"
+changelog_section = "UX"
+bump = "minor"
+
+[[tool.rrt.branch_types]]
+name = "design"
+description = "Design records"
+commit_types = ["docs", "chore"]
+
+[[tool.rrt.version_targets]]
+path = "package.json"
+kind = "package_json"
+""",
+        encoding="utf-8",
+    )
+
+    registry = load_type_registry(tmp_path)
+    assert registry.section_for("security") == "Security"
+    assert registry.bump_for("ux") == "minor"
+    assert registry.allowed_commit_types_on("design/adr") == ("docs", "chore")
+    assert registry.branch_type("snyk") is not None
+
+
+def test_load_type_registry_surfaces_invalid_definition(tmp_path: Path) -> None:
+    from repo_release_tools.config import load_type_registry
+
+    (tmp_path / ".rrt.toml").write_text(
+        """\
+[tool.rrt]
+
+[[tool.rrt.branch_types]]
+name = "design"
+description = "Design records"
+commit_types = ["ghost"]
+
+[[tool.rrt.version_targets]]
+path = "package.json"
+kind = "package_json"
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Failed to load commit/branch type configuration"):
+        load_type_registry(tmp_path)
 
 
 # ---------------------------------------------------------------------------
@@ -3605,6 +3801,71 @@ def test_load_pin_target_missing_valid() -> None:
     assert _load_pin_target_missing("warn") == "warn"
 
 
+# ---------------------------------------------------------------------------
+# pin_policy (issue #271 decision D-6)
+# ---------------------------------------------------------------------------
+
+
+def _load_pin_policy_config(
+    tmp_path: Path, *, top: str = "", pin: str = "", path: str = "a.md"
+) -> RrtConfig:
+    (tmp_path / "a.md").write_text("app@v1.0.0\n", encoding="utf-8")
+    (tmp_path / ".rrt.toml").write_text(
+        f"""\
+[tool.rrt]
+{top}
+
+[[tool.rrt.version_targets]]
+path = "package.json"
+kind = "package_json"
+
+[[tool.rrt.pin_targets]]
+path = "{path}"
+pattern = '(app@v)(\\d+\\.\\d+\\.\\d+)()'
+{pin}
+""",
+        encoding="utf-8",
+    )
+    return load_config(tmp_path)
+
+
+@pytest.mark.parametrize("path", ["a.md", "*.md"])
+@pytest.mark.parametrize(
+    ("top", "pin", "effective"),
+    [
+        ("", "", "final-only"),
+        ('pin_policy = "all"', "", "all"),
+        ('pin_policy = "final-only"', "", "final-only"),
+        ("", 'policy = "all"', "all"),
+        ('pin_policy = "all"', 'policy = "final-only"', "final-only"),
+    ],
+)
+def test_pin_policy_default_global_and_per_target(
+    tmp_path: Path, path: str, top: str, pin: str, effective: str
+) -> None:
+    config = _load_pin_policy_config(tmp_path, top=top, pin=pin, path=path)
+    (target,) = config.global_pin_targets
+    assert config.resolve_pin_policy(target) == effective
+    assert config.resolve_pin(target).policy == effective
+
+
+@pytest.mark.parametrize(
+    ("top", "pin", "message"),
+    [
+        ("pin_policy = 1", "", "pin_policy must be a string"),
+        ('pin_policy = "finals"', "", "pin_policy must be one of all, final-only, got 'finals'"),
+        ("", "policy = true", "pin_targets policy must be a string"),
+        ("", 'policy = "finals"', "pin_targets policy must be one of all, final-only, got"),
+        ("", 'policy = ""', "pin_targets policy must be one of all, final-only, got"),
+    ],
+)
+def test_pin_policy_rejects_invalid_values(
+    tmp_path: Path, top: str, pin: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _load_pin_policy_config(tmp_path, top=top, pin=pin)
+
+
 def test_artifact_target_validate_empty_path() -> None:
     from repo_release_tools.config.model import ArtifactTarget
 
@@ -4240,3 +4501,540 @@ def test_upstream_commit_message_must_be_string(tmp_path: Path) -> None:
     )
     with pytest.raises(ValueError, match="commit_message must be a string"):
         load_or_autodetect_config(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# _load_skeleton_config — [tool.rrt.docs.skeleton]
+# ---------------------------------------------------------------------------
+
+
+def test_load_config_skeleton_absent(tmp_path: Path) -> None:
+    """When [tool.rrt.docs.skeleton] is absent, docs.skeleton is None."""
+    _write_docs_cfg(tmp_path, "\n[tool.rrt.docs]\n")
+    cfg = load_config(tmp_path)
+    assert cfg.docs is not None
+    assert cfg.docs.skeleton is None
+
+
+def test_load_config_skeleton_defaults(tmp_path: Path) -> None:
+    """A bare [tool.rrt.docs.skeleton] table opts in with all defaults."""
+    _write_docs_cfg(tmp_path, "\n[tool.rrt.docs]\n\n[tool.rrt.docs.skeleton]\n")
+    cfg = load_config(tmp_path)
+    assert cfg.docs is not None
+    skeleton_cfg = cfg.docs.skeleton
+    assert isinstance(skeleton_cfg, DocsSkeletonConfig)
+    assert skeleton_cfg.required_sections == ("Overview", "Examples", "Caveats", "Related docs")
+    assert skeleton_cfg.opening_section == "Overview"
+    assert skeleton_cfg.closing_sections == ("Caveats", "Related docs")
+    assert skeleton_cfg.max_heading_depth == 3
+    assert skeleton_cfg.canonical_docstring is True
+    assert skeleton_cfg.exempt_slugs == ()
+    assert skeleton_cfg.max_words_per_sentence == 22.0
+    assert skeleton_cfg.max_em_dashes_per_100_words == 3.5
+    assert skeleton_cfg.min_sentences_for_register == 4
+
+
+def test_load_config_skeleton_overrides(tmp_path: Path) -> None:
+    """Every scalar and list field can be overridden from config."""
+    _write_docs_cfg(
+        tmp_path,
+        "\n[tool.rrt.docs.skeleton]\n"
+        'required_sections = ["Intro", "Notes"]\n'
+        'opening_section = "Intro"\n'
+        'closing_sections = ["Notes"]\n'
+        "max_heading_depth = 4\n"
+        "canonical_docstring = false\n"
+        'exempt_slugs = ["index"]\n'
+        "max_words_per_sentence = 30\n"
+        "max_em_dashes_per_100_words = 1.5\n"
+        "min_sentences_for_register = 6\n",
+    )
+    cfg = load_config(tmp_path)
+    assert cfg.docs is not None and cfg.docs.skeleton is not None
+    skeleton_cfg = cfg.docs.skeleton
+    assert skeleton_cfg.required_sections == ("Intro", "Notes")
+    assert skeleton_cfg.closing_sections == ("Notes",)
+    assert skeleton_cfg.max_heading_depth == 4
+    assert skeleton_cfg.canonical_docstring is False
+    assert skeleton_cfg.exempt_slugs == ("index",)
+    assert skeleton_cfg.max_words_per_sentence == 30.0
+    assert skeleton_cfg.min_sentences_for_register == 6
+
+
+def test_load_config_skeleton_must_be_a_table(tmp_path: Path) -> None:
+    """A non-table skeleton value is rejected."""
+    _write_docs_cfg(tmp_path, '\n[tool.rrt.docs]\nskeleton = "yes"\n')
+    with pytest.raises(ValueError, match="docs.skeleton must be a table"):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ('opening_section = ""', "opening_section must be a non-empty string"),
+        ("opening_section = 3", "opening_section must be a non-empty string"),
+        ('required_sections = "Overview"', "required_sections must be a list of strings"),
+        ("required_sections = [1]", "required_sections must be a list of strings"),
+        ('required_sections = ["Overview", " "]', "must not contain empty entries"),
+        ('max_heading_depth = "deep"', "max_heading_depth must be an integer"),
+        ("max_heading_depth = true", "max_heading_depth must be an integer"),
+        ('max_words_per_sentence = "20"', "max_words_per_sentence must be a number"),
+        ("max_words_per_sentence = true", "max_words_per_sentence must be a number"),
+        ('canonical_docstring = "yes"', "canonical_docstring must be a boolean"),
+    ],
+)
+def test_load_config_skeleton_type_errors(tmp_path: Path, body: str, message: str) -> None:
+    """Malformed skeleton fields raise a descriptive ValueError."""
+    _write_docs_cfg(tmp_path, f"\n[tool.rrt.docs.skeleton]\n{body}\n")
+    with pytest.raises(ValueError, match=message):
+        load_config(tmp_path)
+
+
+def test_load_config_skeleton_validates_cross_field_rules(tmp_path: Path) -> None:
+    """opening_section must appear in required_sections."""
+    _write_docs_cfg(
+        tmp_path,
+        '\n[tool.rrt.docs.skeleton]\nrequired_sections = ["A"]\nopening_section = "B"\n',
+    )
+    with pytest.raises(ValueError, match="opening_section"):
+        load_config(tmp_path)
+
+
+def test_load_config_skeleton_root_override(tmp_path: Path) -> None:
+    """The skeleton check can be pointed at a different source root."""
+    _write_docs_cfg(tmp_path, '\n[tool.rrt.docs.skeleton]\nroot = "lib"\n')
+    cfg = load_config(tmp_path)
+    assert cfg.docs is not None and cfg.docs.skeleton is not None
+    assert cfg.docs.skeleton.root == "lib"
+
+
+def test_skeleton_config_rejects_blank_root() -> None:
+    """DocsSkeletonConfig.validate rejects a whitespace-only root."""
+    with pytest.raises(ValueError, match="root must be a non-empty string"):
+        DocsSkeletonConfig(root="   ").validate()
+
+
+# ---------------------------------------------------------------------------
+# prerelease_base (decision D-1)
+# ---------------------------------------------------------------------------
+
+_PRERELEASE_GROUPS_CONFIG = """\
+[tool.rrt]
+{global_line}
+default_group = "python"
+
+[[tool.rrt.version_groups]]
+name = "python"
+{python_line}
+
+[[tool.rrt.version_groups.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+
+[[tool.rrt.version_groups]]
+name = "web"
+{web_line}
+
+[[tool.rrt.version_groups.version_targets]]
+path = "package.json"
+kind = "package_json"
+"""
+
+
+def _write_prerelease_groups(
+    root: Path, *, global_line: str = "", python_line: str = "", web_line: str = ""
+) -> None:
+    (root / ".rrt.toml").write_text(
+        _PRERELEASE_GROUPS_CONFIG.format(
+            global_line=global_line, python_line=python_line, web_line=web_line
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_prerelease_base_parsed_validated_and_group_override_wins_over_global(
+    tmp_path: Path,
+) -> None:
+    _write_prerelease_groups(
+        tmp_path, global_line='prerelease_base = "minor"', web_line='prerelease_base = "major"'
+    )
+
+    config = load_config(tmp_path)
+
+    assert config.resolve_group("python").prerelease_base == "minor"
+    assert config.resolve_group("web").prerelease_base == "major"
+    assert config.prerelease_base == "minor"
+
+
+def test_prerelease_base_defaults_to_patch_for_every_group(tmp_path: Path) -> None:
+    _write_prerelease_groups(tmp_path)
+
+    config = load_config(tmp_path)
+
+    assert DEFAULT_PRERELEASE_BASE == "patch"
+    assert {group.prerelease_base for group in config.version_groups} == {"patch"}
+    assert config.prerelease_base == "patch"
+
+
+def test_prerelease_base_defaults_to_patch_for_flat_config(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(_RRT_CONFIG, encoding="utf-8")
+
+    config = load_config(tmp_path)
+
+    assert config.prerelease_base == "patch"
+    assert config.resolve_group().prerelease_base == "patch"
+
+
+def test_prerelease_base_global_applies_to_flat_default_group(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(
+        _RRT_CONFIG.replace("[tool.rrt]\n", '[tool.rrt]\nprerelease_base = "minor"\n'),
+        encoding="utf-8",
+    )
+
+    config = load_config(tmp_path)
+
+    assert config.prerelease_base == "minor"
+    assert config.resolve_group("default").prerelease_base == "minor"
+
+
+def test_prerelease_base_global_applies_to_every_version_group(tmp_path: Path) -> None:
+    _write_prerelease_groups(tmp_path, global_line='prerelease_base = "auto"')
+
+    config = load_config(tmp_path)
+
+    assert [group.prerelease_base for group in config.version_groups] == ["auto", "auto"]
+
+
+def test_valid_prerelease_bases_mirror_semver_constants() -> None:
+    from repo_release_tools.version.semver import PRERELEASE_BASES
+
+    assert frozenset(PRERELEASE_BASES) == VALID_PRERELEASE_BASES
+    assert VALID_PRERELEASE_BASES == frozenset({"patch", "minor", "major", "auto"})
+
+
+@pytest.mark.parametrize(
+    ("global_line", "python_line", "web_line"),
+    [
+        pytest.param('prerelease_base = "huge"', "", "", id="global"),
+        pytest.param(
+            'prerelease_base = "huge"',
+            'prerelease_base = "minor"',
+            'prerelease_base = "major"',
+            id="global-shadowed-by-every-group",
+        ),
+    ],
+)
+def test_prerelease_base_rejects_invalid_global_value(
+    tmp_path: Path, global_line: str, python_line: str, web_line: str
+) -> None:
+    _write_prerelease_groups(
+        tmp_path, global_line=global_line, python_line=python_line, web_line=web_line
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=r"prerelease_base must be one of auto, major, minor, patch, got 'huge'",
+    ):
+        load_config(tmp_path)
+
+
+def test_prerelease_base_rejects_invalid_global_value_in_flat_config(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(
+        _RRT_CONFIG.replace("[tool.rrt]\n", '[tool.rrt]\nprerelease_base = "huge"\n'),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match=r"prerelease_base must be one of .*got 'huge'"):
+        load_config(tmp_path)
+
+
+def test_prerelease_base_rejects_invalid_per_group_value(tmp_path: Path) -> None:
+    _write_prerelease_groups(tmp_path, web_line='prerelease_base = "prerelease"')
+
+    with pytest.raises(
+        ValueError,
+        match=r"prerelease_base must be one of auto, major, minor, patch, got 'prerelease'",
+    ):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("global_line", "web_line"),
+    [
+        pytest.param("prerelease_base = 1", "", id="global"),
+        pytest.param("", "prerelease_base = true", id="per-group"),
+        pytest.param("", 'prerelease_base = ["minor"]', id="per-group-list"),
+    ],
+)
+def test_prerelease_base_rejects_non_string_value(
+    tmp_path: Path, global_line: str, web_line: str
+) -> None:
+    _write_prerelease_groups(tmp_path, global_line=global_line, web_line=web_line)
+
+    with pytest.raises(ValueError, match="prerelease_base must be a string"):
+        load_config(tmp_path)
+
+
+def test_prerelease_base_read_from_pyproject_toml(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        """\
+[project]
+name = "example"
+version = "1.0.0"
+
+[tool.rrt]
+prerelease_base = "major"
+
+[[tool.rrt.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+""",
+        encoding="utf-8",
+    )
+
+    assert load_config(tmp_path).prerelease_base == "major"
+
+
+def test_prerelease_base_read_from_package_json(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        """{
+  "name": "example",
+  "version": "1.0.0",
+  "rrt": {
+    "prerelease_base": "minor",
+    "version_targets": [{"path": "package.json", "kind": "package_json"}]
+  }
+}
+""",
+        encoding="utf-8",
+    )
+
+    assert load_config(tmp_path).prerelease_base == "minor"
+
+
+def test_prerelease_base_read_from_cargo_metadata(tmp_path: Path) -> None:
+    (tmp_path / "Cargo.toml").write_text(
+        """\
+[package]
+name = "example"
+version = "1.0.0"
+
+[package.metadata.rrt]
+prerelease_base = "auto"
+
+[[package.metadata.rrt.version_targets]]
+path = "Cargo.toml"
+section = "package"
+field = "version"
+""",
+        encoding="utf-8",
+    )
+
+    assert load_config(tmp_path).prerelease_base == "auto"
+
+
+def test_version_group_prerelease_base_defaults_to_patch() -> None:
+    group = VersionGroup(
+        name="default",
+        release_branch="release/v{version}",
+        changelog_file=Path("CHANGELOG.md"),
+        lock_command=[],
+        generated_files=[],
+        version_targets=[VersionTarget(path=Path("pyproject.toml"), kind="pep621")],
+    )
+
+    assert group.prerelease_base == DEFAULT_PRERELEASE_BASE
+
+
+# ---------------------------------------------------------------------------
+# version_scheme (issue #259, T1.2, decision D-4)
+# ---------------------------------------------------------------------------
+
+
+def test_version_scheme_global_and_group_override_and_default_none(tmp_path: Path) -> None:
+    """A global value applies to every group, a group value wins, unset means None."""
+    _write_prerelease_groups(
+        tmp_path, global_line='version_scheme = "pep440"', web_line='version_scheme = "semver"'
+    )
+
+    config = load_config(tmp_path)
+
+    assert config.resolve_group("python").version_scheme == "pep440"
+    assert config.resolve_group("web").version_scheme == "semver"
+    assert config.version_scheme == "pep440"
+
+    _write_prerelease_groups(tmp_path, python_line='version_scheme = "calver"')
+    config = load_config(tmp_path)
+    assert config.resolve_group("python").version_scheme == "calver"
+    # Unset everywhere -> None, meaning "infer from the primary target".
+    assert config.resolve_group("web").version_scheme is None
+
+    (tmp_path / ".rrt.toml").write_text(_RRT_CONFIG, encoding="utf-8")
+    config = load_config(tmp_path)
+    assert config.version_scheme is None
+    assert config.resolve_group().version_scheme is None
+
+
+def test_version_scheme_global_applies_to_flat_default_group(tmp_path: Path) -> None:
+    (tmp_path / ".rrt.toml").write_text(
+        _RRT_CONFIG.replace("[tool.rrt]\n", '[tool.rrt]\nversion_scheme = "calver"\n'),
+        encoding="utf-8",
+    )
+
+    assert load_config(tmp_path).resolve_group("default").version_scheme == "calver"
+
+
+def test_valid_version_schemes_mirror_scheme_constants() -> None:
+    from repo_release_tools.version.scheme import VERSION_SCHEMES
+
+    assert VERSION_SCHEMES == ("semver", "pep440", "calver")
+    assert frozenset(VERSION_SCHEMES) == VALID_VERSION_SCHEMES
+
+
+@pytest.mark.parametrize(
+    ("global_line", "python_line", "web_line", "bad"),
+    [
+        pytest.param('version_scheme = "semver2"', "", "", "semver2", id="global"),
+        pytest.param(
+            'version_scheme = "semver2"',
+            'version_scheme = "semver"',
+            'version_scheme = "pep440"',
+            "semver2",
+            id="global-shadowed-by-every-group",
+        ),
+        pytest.param("", "", 'version_scheme = "semver2"', "semver2", id="per-group"),
+        pytest.param("", 'version_scheme = "SemVer"', "", "SemVer", id="per-group-case"),
+    ],
+)
+def test_version_scheme_invalid_value_is_config_error(
+    tmp_path: Path, global_line: str, python_line: str, web_line: str, bad: str
+) -> None:
+    _write_prerelease_groups(
+        tmp_path, global_line=global_line, python_line=python_line, web_line=web_line
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=rf"version_scheme must be one of calver, pep440, semver, got '{bad}'",
+    ):
+        load_config(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("global_line", "web_line"),
+    [
+        pytest.param("version_scheme = 1", "", id="global"),
+        pytest.param("", "version_scheme = true", id="per-group"),
+        pytest.param("", 'version_scheme = ["semver"]', id="per-group-list"),
+    ],
+)
+def test_version_scheme_non_string_is_config_error(
+    tmp_path: Path, global_line: str, web_line: str
+) -> None:
+    _write_prerelease_groups(tmp_path, global_line=global_line, web_line=web_line)
+
+    with pytest.raises(ValueError, match="version_scheme must be a string"):
+        load_config(tmp_path)
+
+
+def test_version_scheme_read_from_package_json(tmp_path: Path) -> None:
+    (tmp_path / "package.json").write_text(
+        """{
+  "name": "example",
+  "version": "1.0.0",
+  "rrt": {
+    "version_scheme": "semver",
+    "version_targets": [{"path": "package.json", "kind": "package_json"}]
+  }
+}
+""",
+        encoding="utf-8",
+    )
+
+    assert load_config(tmp_path).version_scheme == "semver"
+
+
+def test_version_group_version_scheme_defaults_to_none() -> None:
+    group = VersionGroup(
+        name="default",
+        release_branch="release/v{version}",
+        changelog_file=Path("CHANGELOG.md"),
+        lock_command=[],
+        generated_files=[],
+        version_targets=[VersionTarget(path=Path("pyproject.toml"), kind="pep621")],
+    )
+
+    assert group.version_scheme is None
+
+
+def test_recommended_config_writers_round_trip_version_scheme(tmp_path: Path) -> None:
+    """`rrt init` renderers keep a configured version_scheme and omit an unset one."""
+    import tomllib
+
+    from repo_release_tools.config import (
+        _render_recommended_rrt_dict,
+        _render_recommended_rrt_toml,
+    )
+
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "x"\nversion = "2026.05.15"\n', encoding="utf-8"
+    )
+    group = VersionGroup(
+        name="default",
+        release_branch="release/v{version}",
+        changelog_file=tmp_path / "CHANGELOG.md",
+        lock_command=[],
+        generated_files=[],
+        version_targets=[VersionTarget(path=tmp_path / "pyproject.toml", kind="pep621")],
+        version_scheme="calver",
+    )
+
+    rendered = _render_recommended_rrt_toml(tmp_path, group)
+    assert tomllib.loads(rendered)["tool"]["rrt"]["version_scheme"] == "calver"
+    assert _render_recommended_rrt_dict(tmp_path, group)["version_scheme"] == "calver"
+
+    (tmp_path / ".rrt.toml").write_text(rendered, encoding="utf-8")
+    assert load_config(tmp_path).version_scheme == "calver"
+
+    unset = dataclasses.replace(group, version_scheme=None)
+    assert "version_scheme" not in _render_recommended_rrt_toml(tmp_path, unset)
+    assert "version_scheme" not in _render_recommended_rrt_dict(tmp_path, unset)
+
+
+def test_load_release_branch_templates(tmp_path: Path) -> None:
+    from repo_release_tools.config import load_release_branch_templates
+
+    assert load_release_branch_templates(tmp_path) == ("release/v{version}",)
+    (tmp_path / "pyproject.toml").write_text("[tool.other]\n", encoding="utf-8")
+    assert load_release_branch_templates(tmp_path) == ("release/v{version}",)
+    (tmp_path / "pyproject.toml").write_text(
+        """\
+[project]
+name = "demo"
+version = "1.0.0"
+
+[tool.rrt]
+default_group = "backend"
+
+[[tool.rrt.version_groups]]
+name = "backend"
+release_branch = "release/backend/v{version}"
+
+[[tool.rrt.version_groups.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+
+[[tool.rrt.version_groups]]
+name = "sdk"
+release_branch = "release/backend/v{version}"
+
+[[tool.rrt.version_groups.version_targets]]
+path = "pyproject.toml"
+kind = "pep621"
+""",
+        encoding="utf-8",
+    )
+    assert load_release_branch_templates(tmp_path) == ("release/backend/v{version}",)
+    (tmp_path / "pyproject.toml").write_text("[tool.rrt]\nrelease_branch = 3\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Failed to load release_branch configuration"):
+        load_release_branch_templates(tmp_path)

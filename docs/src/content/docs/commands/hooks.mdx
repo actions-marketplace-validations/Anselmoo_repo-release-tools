@@ -5,10 +5,12 @@ description: "Pre-commit and lefthook setup for incremental or squash-based chan
 
 # rrt hooks
 
-`repo-release-tools` publishes reusable hooks in `.pre-commit-hooks.yaml`.
+## Overview
 
-The first decision is not *which hook do I add?* — it is *which changelog
-workflow does this repo follow?*
+`repo-release-tools` publishes reusable hooks in `.pre-commit-hooks.yaml`. This page
+covers pre-commit, lefthook, and husky wiring for those hooks. It is written for
+maintainers setting up local policy in a repository. Start with the changelog workflow.
+The hook set follows from that choice.
 
 ## Choose the workflow first
 
@@ -18,18 +20,21 @@ workflow does this repo follow?*
 | `squash` | `rrt-branch-name`, `rrt-commit-subject`, optional `rrt-dirty-tree` / `rrt-doctor` / `rrt-release-check` | repos that squash many commits and do changelog work at release time |
 
 With `changelog_workflow = "squash"`, the changelog-writing and changelog-check
-hooks intentionally skip changelog enforcement. You can leave them configured
-during migration, but the cleaner setup is to remove them and keep only the
-non-changelog policy hooks.
+hooks intentionally skip changelog enforcement.
 
-## Incremental workflow: keep `[Unreleased]` current
+## Examples
+
+Two starting configurations cover most repositories. Pick the one that matches the
+workflow chosen above.
+
+### Incremental workflow: keep `[Unreleased]` current
 
 ```yaml
 default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-update-unreleased
@@ -49,22 +54,21 @@ auto-writes changelog bullets for changelog-relevant commit types, while
 If you prefer manual changelog edits instead of auto-writing them, replace
 `rrt-update-unreleased` with `rrt-changelog`.
 
-## Squash workflow: keep local policy, skip per-commit changelog noise
+### Squash workflow: keep local policy, skip per-commit changelog noise
 
 ```yaml
 default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-commit-subject
 ```
 
-Use this when pull requests are squash-merged and you do not want ten tiny
-commit-level changelog bullets to become one giant release footnote monster.
-Pair it with:
+Use this when pull requests are squash-merged. It keeps ten tiny commit-level
+changelog bullets from becoming one giant release footnote monster. Pair it with:
 
 - `changelog_workflow = "squash"` in repo config
 - GitHub Action `changelog-strategy: "auto"` or `"release-only"`
@@ -90,6 +94,12 @@ Pair it with:
 | `rrt-artifacts-check` | manual | Verify artifact hashes match the committed lock (strict by default) |
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
+| `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
+| `rrt-tree-board` | pre-commit | Advisory board of the files the branch adds, removes or renames; does not block a commit for undeclared files or a missing base; invalid config or a git failure still fails |
+| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches rarely conflict |
+| `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
+| `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
+| `rrt-arch-check` | pre-commit / pre-push | Check the tree against `[tool.rrt.architecture]` and its findings baseline |
 | `rrt-drift-check` | pre-push | Verify agent-facing surfaces match the committed `.rrt/drift.lock.toml` |
 | `rrt-changelog-postcorrect` | manual | Consolidate fragmented changelog entries after a squash merge |
 | `rrt-sync` | manual | List upstream releases newer than the current version |
@@ -99,7 +109,7 @@ Pair it with:
 | `rrt-tag-check` | pre-push | Validate existing git tags follow the configured naming convention |
 
 `rrt-update-unreleased` and `rrt-changelog` are alternatives for the
-incremental workflow. You usually want one or the other, not both.
+incremental workflow.
 
 ## Optional guards
 
@@ -113,7 +123,7 @@ clean repository before publishing work:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-dirty-tree
         stages: [pre-push]
@@ -121,9 +131,8 @@ repos:
 
 ### Doctor check
 
-`rrt-doctor` runs `rrt doctor` against the repository's core automation wiring
-so you can confirm hook and CI surfaces are configured before a release or
-automation rollout:
+`rrt-doctor` runs `rrt doctor` against the repository's core automation wiring.
+Use it to confirm hook and CI surfaces are configured before a release:
 
 ```bash
 pre-commit run rrt-doctor --hook-stage manual
@@ -158,13 +167,86 @@ layout changes before they reach the remote:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-tree-check
         stages: [pre-push]
 ```
 
-Generate or refresh the lock with `rrt tree --lock`.
+Generate or refresh the lock with `rrt tree --snapshot`.
+
+### Tree update and merge driver
+
+`rrt-tree-update` runs `rrt tree --snapshot` and writes the lock only when
+the tracked structure changed. Stage it in `pre-commit` so the lock follows
+every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
+
+When two branches still touch the lock, register `rrt-hooks lock-merge` as a
+git merge driver. It merges the three path sets, so concurrent branches rarely
+conflict. Add the `.gitattributes` line once and commit it:
+
+```text
+.rrt/tree.lock.toml merge=rrt-tree-lock
+```
+
+The driver itself lives in `.git/config`, which git does not share. Every
+clone must run these commands once:
+
+```bash
+git config merge.rrt-tree-lock.name "rrt tree lock"
+git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
+```
+
+Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
+A legacy or unparsable side makes the driver exit 1 and leave git's normal conflict.
+A legacy merge base is treated as empty, so the merge keeps both sides.
+Whatever the driver cannot settle is fixed by running `rrt tree --snapshot` on the merged tree.
+
+Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on
+`PATH`. Register the driver through `uvx` instead:
+
+```bash
+git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P"
+```
+
+### Tree board
+
+`rrt-tree-board` shows what the branch brings in: the files it adds, removes or
+renames. Each undeclared file gets the command that declares or removes it. The
+hook is advisory, even with `board_strict` set: it diffs the index and passes
+`--no-strict --allow-unreachable-base`. A clone without `origin` warns and the commit
+goes on. Invalid config or a git failure still fails the hook. The hook always passes,
+so the manifest sets `verbose: true`. Without it pre-commit hides the board on success:
+
+```yaml
+repos:
+  - repo: https://github.com/Anselmoo/repo-release-tools
+    rev: v2.0.0
+    hooks:
+      - id: rrt-tree-board
+```
+
+For a hard gate run `rrt-hooks tree-board --strict`, or use the `check-tree-board` action input.
+Lefthook prints a command's output by default, so a `run: rrt-hooks tree-board --staged
+--no-strict --allow-unreachable-base` command needs no extra key.
+
+### Architecture check
+
+`rrt-arch-check` runs `rrt arch check --strict` against
+`[tool.rrt.architecture]`. It fails on a finding missing from
+`.rrt/architecture.baseline.toml`, or on a stale baseline entry. Add
+`--check-templates` to also self-test every `.rrt/templates/` kind:
+
+```yaml
+repos:
+  - repo: https://github.com/Anselmoo/repo-release-tools
+    rev: v2.0.0
+    hooks:
+      - id: rrt-arch-check
+        args: [--check-templates]
+```
+
+Seed or shrink the baseline with `rrt arch baseline`.
 
 ### Drift check
 
@@ -175,7 +257,7 @@ Pair it with `pre-push` to prevent publishing stale agent interfaces:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-drift-check
         stages: [pre-push]
@@ -187,8 +269,7 @@ Update the lock with `rrt drift snapshot`.
 
 `rrt-sync` lists upstream releases that are strictly newer than the current
 project version. It is a read-only informational hook registered at the
-`manual` stage — useful in release pipelines to decide whether a bump is
-needed:
+`manual` stage. Use it in release pipelines to decide whether a bump is needed:
 
 ```bash
 # List newer versions one per line
@@ -203,18 +284,20 @@ See `[tool.rrt.upstream]` config and the `rrt sync` command for details.
 ### Config reference & validation
 
 `rrt-config-validate` gates commits and pushes by validating the `[tool.rrt]`
-config — checking that version targets resolve, pin targets reference known
-files, and the overall structure is well-formed. `docs/rrt-config-reference.toml`
-is schema-generated; `rrt-config-reference-check` (manual stage) fails the hook
-run when the file is stale relative to the current schema. (Regenerating and
-staging that file on each commit is repo self-tooling — wire a local
+config. It checks that version targets resolve, that pin targets reference known
+files, and that the structure is well-formed. `docs/rrt-config-reference.toml`
+is schema-generated. `rrt-config-reference-check` (manual stage) fails the hook
+run when that file is stale relative to the current schema.
+
+Regenerating and staging the reference on each commit is repo self-tooling. Wire
+a local
 `bash -c 'rrt config --reference --check || (rrt config --reference && git add …)'`
-hook in your own `.pre-commit-config.yaml` if you vendor the reference.)
+hook in your own `.pre-commit-config.yaml` if you vendor the reference.
 
 ### Changelog lint
 
-`rrt-changelog-lint` enforces changelog entry style on every `pre-commit` run —
-requiring sentence case, capping entry length, and rejecting duplicate bullets
+`rrt-changelog-lint` enforces changelog entry style on every `pre-commit` run.
+It requires sentence case, caps entry length, and rejects duplicate bullets
 before they accumulate.
 
 ### Tag check
@@ -384,3 +467,27 @@ rrt-hooks commit-msg "$1"
 | Validate commit subject | `rrt-commit-subject` (commit-msg) | `rrt-commit-subject {1}` | `rrt-hooks commit-msg "$1"` |
 | Validate branch name | `rrt-branch-name` (pre-commit) | `rrt-hooks pre-commit` | `rrt-hooks pre-commit` |
 | Pre-push unreleased guard | `rrt-changelog` or `rrt-dirty-tree` | `rrt-hooks check-changelog --subject "$(git log -1 --format=%s)" --strategy unreleased` | `rrt-hooks check-changelog --subject "$(git log -1 --format=%s)" --strategy unreleased` |
+
+## Caveats
+
+- Under `changelog_workflow = "squash"` the changelog hooks stay configured but do
+  nothing. You can leave them during migration. The cleaner setup is to remove them
+  and keep only the non-changelog policy hooks.
+- `rrt-update-unreleased` and `rrt-changelog` overlap. Enable one, not both.
+- Commit-msg hooks only fire when `commit-msg` is listed in
+  `default_install_hook_types`. A missing entry skips them silently.
+- `rrt-dirty-tree` fails an ordinary `pre-commit` run, because the working tree is
+  dirty at that point. Register it at `pre-push` or the manual stage.
+- Lefthook and husky call `rrt-hooks` directly. Install `repo-release-tools` first so
+  the binary is on `PATH`.
+- Husky hook files must be executable. Run `chmod +x .husky/<hook>` after creating
+  each one.
+
+## Related docs
+
+- [Hook & Action reference](/repo-release-tools/agent-instructions/) for
+  ready-to-paste agent prompts
+- [GitHub Action](/repo-release-tools/action/) for the CI counterpart of these hooks
+- [`rrt doctor`](/repo-release-tools/commands/doctor/) to verify hook and CI wiring
+- [`rrt branch`](/repo-release-tools/commands/branch/) for the branch naming the
+  hooks enforce

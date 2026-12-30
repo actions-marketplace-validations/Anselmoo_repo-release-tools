@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -17,12 +18,13 @@ from repo_release_tools.changelog import (
     parse_conventional_commit,
 )
 from repo_release_tools.commands._cli_shared import add_dry_run_flag
+from repo_release_tools.commands._git_shared import split_generated_dirt
+from repo_release_tools.commands.arch_cmd import _add_arch_hook_arguments, cmd_arch_hook
 from repo_release_tools.commands.artifacts_cmd import _add_artifacts_strict_argument, cmd_artifacts
 from repo_release_tools.commands.branch import (
     BRANCH_SLUG_RE,
     CONVENTIONAL_TYPES,
     SLUG_MAX,
-    normalize_commit_type,
 )
 from repo_release_tools.commands.changelog_lint import cmd_changelog_lint
 from repo_release_tools.commands.config_cmd import cmd_config
@@ -46,60 +48,141 @@ from repo_release_tools.commands.git_sync import (
 from repo_release_tools.commands.release_cmd import cmd_release_check
 from repo_release_tools.commands.sync_cmd import cmd_sync
 from repo_release_tools.commands.tag import cmd_tag_check
-from repo_release_tools.commands.tree import cmd_tree
 from repo_release_tools.config import (
     DEFAULT_CHANGELOG,
     DEFAULT_CHANGELOG_WORKFLOW,
+    DEFAULT_RELEASE_BRANCH,
     is_missing_tool_rrt_error,
-    load_extra_branch_types,
     load_or_autodetect_config,
+    load_release_branch_templates,
+    load_type_registry,
+)
+from repo_release_tools.conventions import (
+    BOT_BRANCH_TYPES,
+    MAGIC_BRANCH_TYPES,
+    TypeRegistry,
+    build_registry,
+    format_type_lines,
+)
+from repo_release_tools.state import (
+    merge_tree_lock_paths,
+    read_lock,
+    tree_lock_is_legacy,
+    write_tree_lock,
 )
 from repo_release_tools.ui import VerbosePrinter
+from repo_release_tools.version.calver import CalVersion
 from repo_release_tools.version.semver import Version
 from repo_release_tools.workflow import git
 
 ALLOWED_BRANCH_NAMES = ("main", "master", "develop")
-MAGIC_BRANCH_TYPES = ("claude", "codex", "copilot")
-BOT_BRANCH_TYPES = ("dependabot", "renovate")
 ALLOWED_BRANCH_TYPES = (*CONVENTIONAL_TYPES, *MAGIC_BRANCH_TYPES, *BOT_BRANCH_TYPES)
+
+
+def _branch_registry(registry: TypeRegistry | None, extra_types: tuple[str, ...]) -> TypeRegistry:
+    """Return *registry*, or the built-ins plus the ``extra_branch_types`` shorthand."""
+    if registry is not None:
+        return registry
+    return build_registry(extra_branch_types=extra_types)
+
+
+def _commit_registry(registry: TypeRegistry | None, extra_types: tuple[str, ...]) -> TypeRegistry:
+    """Return *registry*, or the built-ins plus the ``extra_commit_types`` shorthand."""
+    if registry is not None:
+        return registry
+    return build_registry(extra_commit_types=extra_types)
+
+
+DEFAULT_RELEASE_BRANCHES = (DEFAULT_RELEASE_BRANCH,)
+
+
+def _is_release_version(raw: str) -> bool:
+    """Return whether *raw* is a SemVer, PEP 440 or CalVer version string."""
+    try:
+        Version.parse(raw)
+    except ValueError:
+        pass
+    else:
+        return True
+    try:
+        CalVersion.parse(raw)
+    except ValueError:
+        return False
+    return True
+
+
+def _release_branch_problem(
+    branch_name: str, release_branches: tuple[str, ...]
+) -> tuple[bool, str | None]:
+    """Match *branch_name* against the ``release_branch`` templates.
+
+    Returns ``(matched, problem)``: ``matched`` is true when the name has the
+    shape of a template, and ``problem`` is an error when no template accepts
+    the version part.
+    """
+    rejected: list[str] = []
+    for template in release_branches:
+        prefix, placeholder, suffix = template.partition("{version}")
+        if not placeholder:
+            if branch_name == template:
+                return True, None
+            continue
+        if (
+            len(branch_name) > len(prefix) + len(suffix)
+            and branch_name.startswith(prefix)
+            and branch_name.endswith(suffix)
+        ):
+            version = branch_name[len(prefix) : len(branch_name) - len(suffix)]
+            if _is_release_version(version):
+                return True, None
+            rejected.append(template.replace("{version}", "<version>"))
+    if rejected:
+        shapes = " or ".join(rejected)
+        return True, f"Release branch {branch_name!r} must use {shapes} with a valid version."
+    return False, None
 
 
 def validate_branch_name(
     branch_name: str,
     *,
     extra_types: tuple[str, ...] = (),
+    registry: TypeRegistry | None = None,
+    release_branches: tuple[str, ...] = DEFAULT_RELEASE_BRANCHES,
 ) -> str | None:
-    """Validate the current branch name."""
+    """Validate a branch name against the repository's branch types.
+
+    *registry* holds the resolved types; without it the built-ins plus the
+    *extra_types* shorthand apply. A type with ``slug = "any"`` (bots and
+    ``extra_branch_types``) only needs a non-empty slug.
+
+    *release_branches* holds the ``release_branch`` templates of every version
+    group; a name matching one of them with a SemVer, PEP 440 or CalVer
+    version is a valid release branch.
+    """
     if not branch_name:
         return None
 
     if branch_name in ALLOWED_BRANCH_NAMES:
         return None
 
-    if branch_name.startswith("release/v"):
-        version = branch_name.removeprefix("release/v")
-        try:
-            Version.parse(version)
-        except ValueError:
-            return f"Release branch {branch_name!r} must use release/v<semver>."
-        return None
+    matched, problem = _release_branch_problem(branch_name, release_branches)
+    if matched:
+        return problem
 
     if "/" not in branch_name:
         return f"Branch {branch_name!r} must use <type>/<kebab-case-description>."
 
     type_part, slug = branch_name.split("/", 1)
-    passthrough_types = (*MAGIC_BRANCH_TYPES, *BOT_BRANCH_TYPES, *extra_types)
-    if type_part not in passthrough_types:
-        try:
-            normalize_commit_type(type_part)
-        except argparse.ArgumentTypeError:
-            allowed = ", ".join((*ALLOWED_BRANCH_TYPES, *extra_types))
-            return f"Branch type {type_part!r} is invalid. Choose one of: {allowed}."
+    types = _branch_registry(registry, extra_types)
+    branch_type = types.branch_type(type_part)
+    if branch_type is None:
+        allowed = ", ".join(types.branch_type_names)
+        return f"Branch type {type_part!r} is invalid. Choose one of: {allowed}."
 
-    # Bot and passthrough branches (dependabot, renovate, extra_branch_types)
-    # use externally-generated slugs that may contain slashes and underscores,
+    # Bot branches and slug="any" types (including extra_branch_types) use
+    # externally-generated slugs that may contain slashes and underscores,
     # so skip slug format and length validation for them.
-    if type_part in (*BOT_BRANCH_TYPES, *extra_types):
+    if branch_type.slug == "any":
         if not slug:
             return f"Branch {branch_name!r} must have a non-empty slug after '/'."
         return None
@@ -125,42 +208,78 @@ def read_commit_subject(message_file: Path) -> str:
     return ""
 
 
+GIT_GENERATED_SUBJECT_PREFIXES = ("Merge ", 'Revert "', 'Reapply "')
+
+
 def validate_commit_subject(
     subject: str,
     extra_types: tuple[str, ...] = (),
+    *,
+    registry: TypeRegistry | None = None,
+    branch: str = "",
 ) -> str | None:
-    """Validate a commit subject against the project's conventional commit rules."""
+    """Validate a commit subject against the project's conventional commit rules.
+
+    *registry* holds the resolved types; without it the built-ins plus the
+    *extra_types* shorthand apply. The separator is checked strictly:
+    ``type(scope)!: description`` with no space before the colon and one
+    after it. When *branch* is given and its branch type restricts
+    ``commit_types``, a subject of any other type is rejected.
+
+    Subjects that git writes itself are exempt: ``Merge …`` from a merge, and
+    ``Revert "…"`` / ``Reapply "…"`` from ``git revert``.
+    """
     if not subject:
         return "Commit message is empty."
 
-    if subject.startswith("Merge "):
+    if subject.startswith(GIT_GENERATED_SUBJECT_PREFIXES):
         return None
 
+    types = _commit_registry(registry, extra_types)
     if subject.startswith(("fixup! ", "squash! ")):
         _, _, rewritten = subject.partition(" ")
-        if parse_conventional_commit(rewritten, extra_types) is not None:
+        if parse_conventional_commit(rewritten, registry=types, strict=True) is not None:
             return None
 
-    if parse_conventional_commit(subject, extra_types) is not None:
-        return None
+    parsed = parse_conventional_commit(subject, registry=types, strict=True)
+    if parsed is None:
+        if parse_conventional_commit(subject, registry=types) is not None:
+            return (
+                "Commit subject must put the colon right after the type or scope and "
+                "exactly one space after it, for example 'feat(cli): add hook installer'."
+            )
+        return "\n".join(
+            [
+                "Commit subject must follow Conventional Commits, for example "
+                "'feat(cli): add hook installer'. Allowed types:",
+                *format_type_lines(types.commit_types),
+            ],
+        )
 
-    allowed_types = (*CONVENTIONAL_TYPES, "deps", *extra_types)
-    allowed = ", ".join(allowed_types)
-    return (
-        "Commit subject must follow Conventional Commits, for example "
-        f"'feat(cli): add hook installer'. Allowed types: {allowed}."
-    )
+    allowed_on_branch = types.allowed_commit_types_on(branch)
+    if allowed_on_branch and parsed.type not in allowed_on_branch:
+        allowed = [ct for name in allowed_on_branch if (ct := types.commit_type(name))]
+        return "\n".join(
+            [
+                f"Commit type {parsed.type!r} is not allowed on branch {branch!r}. "
+                "Allowed types on this branch:",
+                *format_type_lines(allowed),
+            ],
+        )
+    return None
 
 
 def _parse_subject_for_changelog(
     subject: str,
     extra_types: tuple[str, ...] = (),
+    *,
+    registry: TypeRegistry | None = None,
 ) -> ParsedCommit | None:
     """Parse a commit subject while tolerating fixup and squash prefixes."""
     candidate = subject
     if candidate.startswith(("fixup! ", "squash! ")):
         _, _, candidate = candidate.partition(" ")
-    return parse_conventional_commit(candidate, extra_types)
+    return parse_conventional_commit(candidate, extra_types, registry=registry)
 
 
 def commit_type_requires_changelog(
@@ -168,17 +287,28 @@ def commit_type_requires_changelog(
     *,
     breaking: bool = False,
     extra_section_map: dict[str, str] | None = None,
+    registry: TypeRegistry | None = None,
 ) -> bool:
-    """Return whether a conventional commit type should update the changelog."""
+    """Return whether a conventional commit type should update the changelog.
+
+    With *registry* the type's own ``changelog_required`` decides; otherwise
+    the built-in section map (merged with *extra_section_map*) applies.
+    """
     if breaking:
         return True
+    if registry is not None:
+        return registry.requires_changelog(commit_type)
     merged_map = {**SECTION_MAP, **(extra_section_map or {})}
     section = merged_map.get(commit_type.lower())
     return section is not None and section != "Maintenance"
 
 
-def branch_requires_changelog(branch_name: str) -> bool:
-    """Return whether a branch type should stage a changelog update."""
+def branch_requires_changelog(branch_name: str, *, registry: TypeRegistry | None = None) -> bool:
+    """Return whether a branch type should stage a changelog update.
+
+    The branch type's ``changelog_required`` decides; *registry* defaults to
+    the built-in types.
+    """
     if (
         not branch_name
         or branch_name in ALLOWED_BRANCH_NAMES
@@ -189,19 +319,18 @@ def branch_requires_changelog(branch_name: str) -> bool:
         return False
 
     type_part, _ = branch_name.split("/", 1)
-    try:
-        normalized_type = normalize_commit_type(type_part)
-    except argparse.ArgumentTypeError:
-        return False
-    return commit_type_requires_changelog(normalized_type)
+    return (registry or TypeRegistry()).branch_requires_changelog(type_part)
 
 
-def commit_subject_requires_changelog(subject: str) -> bool:
+def commit_subject_requires_changelog(
+    subject: str, *, registry: TypeRegistry | None = None
+) -> bool:
     """Return whether a commit subject should include a changelog update."""
-    parsed = _parse_subject_for_changelog(subject)
+    types = registry or TypeRegistry()
+    parsed = _parse_subject_for_changelog(subject, registry=types)
     if parsed is None:
         return False
-    return commit_type_requires_changelog(parsed.type, breaking=parsed.breaking)
+    return commit_type_requires_changelog(parsed.type, breaking=parsed.breaking, registry=types)
 
 
 _CHANGELOG_META_RE = re.compile(
@@ -549,45 +678,65 @@ def run_branch_name_check(
     *,
     title: str,
     extra_types: tuple[str, ...] = (),
+    registry: TypeRegistry | None = None,
+    release_branches: tuple[str, ...] = DEFAULT_RELEASE_BRANCHES,
     verbose: int = 0,
 ) -> int:
-    """Validate an explicit branch name."""
+    """Validate an explicit branch name.
+
+    *registry* holds the resolved branch types; without it the built-ins plus
+    the *extra_types* shorthand apply.
+    """
     p = VerbosePrinter(verbose=verbose)
     p.verbose_line(f"check-branch-name: {branch_name!r}")
-    problem = validate_branch_name(branch_name, extra_types=extra_types)
+    types = _branch_registry(registry, extra_types)
+    problem = validate_branch_name(branch_name, registry=types, release_branches=release_branches)
     if problem is None:
         p.verbose_line("  branch name OK")
         return 0
 
-    all_types = (*ALLOWED_BRANCH_TYPES, *extra_types)
-    p.verbose_line(f"  allowed types: {', '.join(all_types)}", level=2)
+    p.verbose_line(f"  allowed types: {', '.join(types.branch_type_names)}", level=2)
     return emit_failure(
         title,
         [
             problem,
             "Expected: <type>/<kebab-case-description>.",
+            "Allowed types:",
+            *format_type_lines(types.branch_types),
             (
-                "Allowed types: "
-                f"{', '.join(all_types)} "
-                "(including AI helper branches: claude, codex, copilot"
-                " and bot branches: dependabot, renovate)."
+                f"Also allowed: {', '.join(ALLOWED_BRANCH_NAMES)}, "
+                f"{', '.join(t.replace('{version}', '<version>') for t in release_branches)}."
             ),
-            f"Also allowed: {', '.join(ALLOWED_BRANCH_NAMES)}, release/v<semver>.",
         ],
     )
 
 
-def run_commit_subject_check(subject: str, *, title: str, verbose: int = 0) -> int:
-    """Validate an explicit commit subject."""
+def run_commit_subject_check(
+    subject: str,
+    *,
+    title: str,
+    extra_types: tuple[str, ...] = (),
+    registry: TypeRegistry | None = None,
+    branch: str = "",
+    verbose: int = 0,
+) -> int:
+    """Validate an explicit commit subject.
+
+    *registry* holds the resolved commit types; without it the built-ins plus
+    the *extra_types* shorthand (``extra_commit_types``) apply. *branch*
+    enables the branch type's ``commit_types`` restriction.
+    """
     p = VerbosePrinter(verbose=verbose)
     p.verbose_line(f"check-commit-subject: {subject!r}")
-    parsed_commit = parse_conventional_commit(subject)
+    types = _commit_registry(registry, extra_types)
+    p.verbose_line(f"  commit types: {', '.join(types.commit_type_names)}", level=3)
+    parsed_commit = parse_conventional_commit(subject, registry=types)
     if parsed_commit is not None:
         p.verbose_line(
             f"  type={parsed_commit.type!r}, scope={parsed_commit.scope!r}",
             level=2,
         )
-    problem = validate_commit_subject(subject)
+    problem = validate_commit_subject(subject, registry=types, branch=branch)
     if problem is None:
         p.verbose_line("  subject OK")
         return 0
@@ -595,20 +744,43 @@ def run_commit_subject_check(subject: str, *, title: str, verbose: int = 0) -> i
     return emit_failure(
         title,
         [
-            problem,
+            *problem.splitlines(),
             f"Found subject: {subject!r}.",
         ],
     )
 
 
-def run_dirty_tree_check(cwd: Path, *, title: str, verbose: int = 0) -> int:
-    """Validate that the working tree is clean."""
+def run_dirty_tree_check(
+    cwd: Path, *, title: str, verbose: int = 0, ignore_generated: bool = False
+) -> int:
+    """Validate that the working tree is clean.
+
+    With *ignore_generated*, paths matching ``[tool.rrt.git].generated`` do
+    not count as dirty. The split is the one ``rrt git check-dirty-tree``
+    uses, so both surfaces agree on which entries are generated.
+    """
     p = VerbosePrinter(verbose=verbose)
     p.verbose_line("check-dirty-tree")
     if not git.is_git_repository(cwd):
         return emit_failure(
             title,
             [f"{cwd} is not inside a Git work tree."],
+        )
+
+    if ignore_generated:
+        try:
+            split = split_generated_dirt(cwd)
+        except (RuntimeError, ValueError) as exc:
+            return emit_failure(title, [str(exc)])
+        for entry in split.generated:
+            p.verbose_line(f"  generated (ignored): {entry.path}")
+        if not split.other:
+            p.verbose_line("  working tree clean (generated paths ignored)")
+            return 0
+        changed = ", ".join(entry.short_line for entry in split.other)
+        return emit_failure(
+            title,
+            ["Working tree has uncommitted changes.", f"Changed entries: {changed}."],
         )
 
     if git.working_tree_clean(cwd):
@@ -626,6 +798,89 @@ def run_dirty_tree_check(cwd: Path, *, title: str, verbose: int = 0) -> int:
             (f"Changed entries: {', '.join(lines) if lines else '<unavailable>'}."),
         ],
     )
+
+
+_LOCK_MERGE_FALLBACK = (
+    "Left the file unchanged so git reports the conflict; "
+    "resolve it with `rrt tree --snapshot` on the merged tree."
+)
+
+
+def _read_tree_lock_paths(path: Path, *, as_base: bool = False) -> set[str]:
+    """Return the ``snapshot.paths`` of the schema-2 tree lock at *path*.
+
+    Args:
+        path: Lock file to read.
+        as_base: Read the merge base. A missing, empty or legacy (schema-less)
+            base is an empty path set, so the merge keeps everything both
+            sides have. That covers the add/add case and a branch that was
+            cut before the lock moved to schema 2.
+
+    Returns:
+        The locked paths.
+
+    Raises:
+        ValueError: The file is unreadable, not valid TOML, a legacy lock
+            without a schema (unless *as_base*), or its ``snapshot.paths`` is
+            not a string list.
+    """
+    try:
+        data = read_lock(path)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"{path}: cannot be parsed ({exc})") from exc
+    if tree_lock_is_legacy(data):
+        if as_base:
+            return set()
+        raise ValueError(f"{path}: not a schema-2 tree lock (missing or legacy format)")
+    snapshot = data.get("snapshot")
+    paths = snapshot.get("paths") if isinstance(snapshot, dict) else None
+    if not isinstance(paths, list) or not all(isinstance(item, str) for item in paths):
+        raise ValueError(f"{path}: snapshot.paths is not a list of strings")
+    return set(paths)
+
+
+def run_lock_merge(base: Path, ours: Path, theirs: Path, *, target: str = "") -> int:
+    """Run the tree-lock merge driver and write the result into *ours*.
+
+    Git calls the driver as ``lock-merge %O %A %B %P``. The merged lock is
+    the three-way set merge of the three path lists. A missing, empty or
+    legacy *base* is an empty set, so the result is *ours* and *theirs*
+    combined. A legacy or unparsable *ours* or *theirs*, or an unparsable
+    *base*, leaves *ours* untouched and returns 1, so git keeps its normal
+    conflict; the fix is then ``rrt tree --snapshot`` on the merged tree. The
+    result replaces *ours* atomically, so a failed write keeps it intact too.
+
+    Args:
+        base: Common ancestor lock (``%O``).
+        ours: Current branch lock (``%A``); receives the result.
+        theirs: Merged-in branch lock (``%B``).
+        target: Repository path being merged (``%P``), used in messages.
+
+    Returns:
+        ``0`` when *ours* holds the merged lock, ``1`` otherwise.
+    """
+    try:
+        merged = merge_tree_lock_paths(
+            _read_tree_lock_paths(base, as_base=True),
+            _read_tree_lock_paths(ours),
+            _read_tree_lock_paths(theirs),
+        )
+    except ValueError as exc:
+        return emit_failure(
+            f"lock-merge failed{f' for {target}' if target else ''}.",
+            [str(exc), _LOCK_MERGE_FALLBACK],
+        )
+    try:
+        write_tree_lock(ours, merged)
+    except OSError as exc:
+        return emit_failure(
+            f"lock-merge failed{f' for {target}' if target else ''}.",
+            [
+                f"{ours}: cannot be written ({exc})",
+                _LOCK_MERGE_FALLBACK,
+            ],
+        )
+    return 0
 
 
 def run_docs_check(cwd: Path, lock_file: str = ".rrt/docs.lock.toml", verbose: int = 0) -> int:
@@ -682,17 +937,29 @@ def run_docs_check(cwd: Path, lock_file: str = ".rrt/docs.lock.toml", verbose: i
     )
 
 
+def _load_registry(cwd: Path, title: str) -> TypeRegistry | int:
+    """Return the repository's type registry, or the failure exit code for *title*."""
+    try:
+        return load_type_registry(cwd)
+    except ValueError as exc:
+        return emit_failure(title, [str(exc)])
+
+
 def run_pre_commit(cwd: Path, *, verbose: int = 0) -> int:
     """Validate the active branch during pre-commit."""
+    title = "Commit blocked by branch naming policy."
     p = VerbosePrinter(verbose=verbose)
     branch_name = git.current_branch(cwd)
     p.verbose_line(f"pre-commit: branch={branch_name!r}")
-    extra_types = load_extra_branch_types(cwd)
-    p.verbose_line(f"  extra branch types: {extra_types}", level=3)
+    registry = _load_registry(cwd, title)
+    if isinstance(registry, int):
+        return registry
+    p.verbose_line(f"  branch types: {', '.join(registry.branch_type_names)}", level=3)
     return run_branch_name_check(
         branch_name,
-        title="Commit blocked by branch naming policy.",
-        extra_types=extra_types,
+        title=title,
+        registry=registry,
+        release_branches=load_release_branch_templates(cwd),
         verbose=verbose,
     )
 
@@ -712,8 +979,11 @@ def run_pre_commit_changelog(
     except RuntimeError as exc:
         return emit_failure("Commit blocked by changelog policy.", [str(exc)])
 
+    registry = _load_registry(cwd, "Commit blocked by changelog policy.")
+    if isinstance(registry, int):
+        return registry
     branch_name = git.current_branch(cwd)
-    if not branch_requires_changelog(branch_name):
+    if not branch_requires_changelog(branch_name, registry=registry):
         p.verbose_line(f"  skipped (branch {branch_name!r} does not require changelog)")
         return 0
 
@@ -734,14 +1004,29 @@ def run_pre_commit_changelog(
     )
 
 
-def run_commit_msg(message_path: Path, *, verbose: int = 0) -> int:
-    """Validate the commit subject during commit-msg."""
+def run_commit_msg(
+    message_path: Path,
+    *,
+    extra_types: tuple[str, ...] = (),
+    registry: TypeRegistry | None = None,
+    branch: str = "",
+    verbose: int = 0,
+) -> int:
+    """Validate the commit subject during commit-msg.
+
+    *registry* (or the *extra_types* shorthand) and *branch* are forwarded to
+    :func:`run_commit_subject_check`; an empty *branch* (detached HEAD during
+    a rebase) skips the branch's ``commit_types`` restriction.
+    """
     subject = read_commit_subject(message_path)
     p = VerbosePrinter(verbose=verbose)
-    p.verbose_line(f"commit-msg: file={message_path!s}", level=2)
+    p.verbose_line(f"commit-msg: file={message_path!s} branch={branch!r}", level=2)
     return run_commit_subject_check(
         subject,
         title="Commit blocked by commit message policy.",
+        extra_types=extra_types,
+        registry=registry,
+        branch=branch,
         verbose=verbose,
     )
 
@@ -772,7 +1057,10 @@ def run_update_unreleased(
     except RuntimeError as exc:
         return emit_failure("Changelog update failed.", [str(exc)])
 
-    if not commit_subject_requires_changelog(subject):
+    registry = _load_registry(cwd, "Changelog update failed.")
+    if isinstance(registry, int):
+        return registry
+    if not commit_subject_requires_changelog(subject, registry=registry):
         p.verbose_line("  skipped (non-changelog commit type)")
         return 0
     if is_changelog_meta_commit(subject):
@@ -794,7 +1082,7 @@ def run_update_unreleased(
     original = changelog_path.read_text(encoding="utf-8")
     fmt = detect_changelog_format(changelog_file)
     p.verbose_line(f"  format: {fmt}", level=2)
-    updated = append_to_unreleased(original, subject, fmt)
+    updated = append_to_unreleased(original, subject, fmt, registry=registry)
     if updated != original:
         changelog_path.write_text(updated, encoding="utf-8")
         git.run(["git", "add", "--", changelog_file], cwd, dry_run=False, label="stage changelog")
@@ -838,7 +1126,10 @@ def run_changelog_check(
     """
     p = VerbosePrinter(verbose=verbose)
     p.verbose_line(f"check-changelog: subject={subject!r}")
-    if not commit_subject_requires_changelog(subject):
+    registry = _load_registry(cwd, title)
+    if isinstance(registry, int):
+        return registry
+    if not commit_subject_requires_changelog(subject, registry=registry):
         p.verbose_line("  skipped (non-changelog commit type)")
         return 0
 
@@ -1036,6 +1327,11 @@ def main(argv: list[str] | None = None) -> int:
         required=True,
         help="Commit subject to validate.",
     )
+    subject_check_parser.add_argument(
+        "--branch",
+        default=None,
+        help="Branch the commit lands on; applies that branch type's commit_types restriction.",
+    )
 
     changelog_check_parser = subparsers.add_parser(
         "check-changelog",
@@ -1109,9 +1405,14 @@ def main(argv: list[str] | None = None) -> int:
         help="Changelog path to update.",
     )
 
-    subparsers.add_parser(
+    dirty_tree_parser = subparsers.add_parser(
         "check-dirty-tree",
         help="Validate that the current working tree is clean.",
+    )
+    dirty_tree_parser.add_argument(
+        "--ignore-generated",
+        action="store_true",
+        help="Do not count paths matching [tool.rrt.git].generated as dirty.",
     )
 
     subparsers.add_parser(
@@ -1183,6 +1484,38 @@ def main(argv: list[str] | None = None) -> int:
         "tree-check",
         help="Validate project tree structure against .rrt/tree.lock.toml (strict).",
     )
+    subparsers.add_parser(
+        "tree-update",
+        help="Refresh .rrt/tree.lock.toml from git-tracked paths (writes only on change).",
+    )
+    lock_merge_parser = subparsers.add_parser(
+        "lock-merge",
+        help="Git merge driver for .rrt/tree.lock.toml (three-way path-set merge).",
+    )
+    lock_merge_parser.add_argument("base", help="Common ancestor lock (%%O).")
+    lock_merge_parser.add_argument("ours", help="Current branch lock (%%A); receives the result.")
+    lock_merge_parser.add_argument("theirs", help="Merged-in branch lock (%%B).")
+    lock_merge_parser.add_argument(
+        "path", nargs="?", default="", help="Repository path being merged (%%P)."
+    )
+    tree_board_parser = subparsers.add_parser(
+        "tree-board",
+        help="Show the files this branch adds, removes or renames (rrt tree board).",
+    )
+    # Flags are shared with `rrt tree board`, so the hook and the command cannot drift
+    # apart. argparse needs them before parsing, so the import runs for every hook. It
+    # loads only the small flags module, never the board engine, and cannot be
+    # module-level: commands.git_inspect imports this module.
+    from repo_release_tools.commands._tree_board_args import add_tree_board_arguments
+
+    add_tree_board_arguments(tree_board_parser)
+    arch_check_parser = subparsers.add_parser(
+        "arch-check",
+        help="Check the declared architecture skeleton (rrt arch check --strict).",
+    )
+    # Flags are shared with commands/arch_cmd.py, so --root and
+    # --check-templates cannot drift between the CLI and the hook.
+    _add_arch_hook_arguments(arch_check_parser)
     drift_check_parser = subparsers.add_parser(
         "drift-check",
         help="Verify agent-surface drift lockfile is current (rrt drift check).",
@@ -1308,22 +1641,46 @@ def main(argv: list[str] | None = None) -> int:
                 Path.cwd(), changelog_file=parsed.changelog_file, verbose=verbose
             )
         case "commit-msg":
-            return run_commit_msg(Path(parsed.message_file), verbose=verbose)
+            title = "Commit blocked by commit message policy."
+            registry = _load_registry(Path.cwd(), title)
+            if isinstance(registry, int):
+                return registry
+            return run_commit_msg(
+                Path(parsed.message_file),
+                registry=registry,
+                branch=git.current_branch(Path.cwd()),
+                verbose=verbose,
+            )
         case "check-branch-name":
-            extra_types = load_extra_branch_types(Path.cwd())
+            title = "Branch name validation failed."
+            registry = _load_registry(Path.cwd(), title)
+            if isinstance(registry, int):
+                return registry
             return run_branch_name_check(
                 parsed.branch,
-                title="Branch name validation failed.",
-                extra_types=extra_types,
+                title=title,
+                registry=registry,
+                release_branches=load_release_branch_templates(Path.cwd()),
                 verbose=verbose,
             )
         case "check-commit-subject":
+            title = "Commit subject validation failed."
+            registry = _load_registry(Path.cwd(), title)
+            if isinstance(registry, int):
+                return registry
             return run_commit_subject_check(
-                parsed.subject, title="Commit subject validation failed.", verbose=verbose
+                parsed.subject,
+                title=title,
+                registry=registry,
+                branch=parsed.branch or "",
+                verbose=verbose,
             )
         case "check-dirty-tree":
             return run_dirty_tree_check(
-                Path.cwd(), title="Dirty tree validation failed.", verbose=verbose
+                Path.cwd(),
+                title="Dirty tree validation failed.",
+                verbose=verbose,
+                ignore_generated=parsed.ignore_generated,
             )
         case "check-docs":
             return run_docs_check(Path.cwd(), verbose=verbose)
@@ -1351,7 +1708,41 @@ def main(argv: list[str] | None = None) -> int:
                 verbose=verbose,
                 format="classic",
             )
+            from repo_release_tools.commands.tree import cmd_tree
+
             return cmd_tree(tree_args)
+        case "tree-update":
+            tree_update_args = argparse.Namespace(
+                path=None,
+                root=".",
+                max_depth=None,
+                dirs_only=False,
+                show_hidden=False,
+                inject=None,
+                anchor=None,
+                fix_empty_dirs=False,
+                dry_run=False,
+                strict_empty_dirs=False,
+                snapshot=True,
+                check=False,
+                strict=False,
+                verbose=verbose,
+                format="classic",
+            )
+            from repo_release_tools.commands.tree import cmd_tree
+
+            return cmd_tree(tree_update_args)
+        case "tree-board":
+            from repo_release_tools.commands.tree_board import cmd_tree_board
+
+            return cmd_tree_board(parsed)
+        case "lock-merge":
+            return run_lock_merge(
+                Path(parsed.base), Path(parsed.ours), Path(parsed.theirs), target=parsed.path
+            )
+        case "arch-check":
+            parsed.verbose = verbose
+            return cmd_arch_hook(parsed)
         case "drift-check":
             parsed.verbose = verbose
             return cmd_drift_check(parsed)
@@ -1391,7 +1782,7 @@ def main(argv: list[str] | None = None) -> int:
             )
         case "tag-check":
             return cmd_tag_check(
-                argparse.Namespace(strict=False, prefix="v", group=None, verbose=verbose)
+                argparse.Namespace(strict=False, prefix=None, group=None, verbose=verbose)
             )
         case "check-eol":
             parsed.verbose = verbose
@@ -1526,12 +1917,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
 
-PRE_COMMIT_DOC = """# rrt hooks
+PRE_COMMIT_DOC = """## Overview
 
-`repo-release-tools` publishes reusable hooks in `.pre-commit-hooks.yaml`.
-
-The first decision is not *which hook do I add?* — it is *which changelog
-workflow does this repo follow?*
+`repo-release-tools` publishes reusable hooks in `.pre-commit-hooks.yaml`. This page
+covers pre-commit, lefthook, and husky wiring for those hooks. It is written for
+maintainers setting up local policy in a repository. Start with the changelog workflow.
+The hook set follows from that choice.
 
 ## Choose the workflow first
 
@@ -1541,18 +1932,21 @@ workflow does this repo follow?*
 | `squash` | `rrt-branch-name`, `rrt-commit-subject`, optional `rrt-dirty-tree` / `rrt-doctor` / `rrt-release-check` | repos that squash many commits and do changelog work at release time |
 
 With `changelog_workflow = "squash"`, the changelog-writing and changelog-check
-hooks intentionally skip changelog enforcement. You can leave them configured
-during migration, but the cleaner setup is to remove them and keep only the
-non-changelog policy hooks.
+hooks intentionally skip changelog enforcement.
 
-## Incremental workflow: keep `[Unreleased]` current
+## Examples
+
+Two starting configurations cover most repositories. Pick the one that matches the
+workflow chosen above.
+
+### Incremental workflow: keep `[Unreleased]` current
 
 ```yaml
 default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-update-unreleased
@@ -1572,22 +1966,21 @@ auto-writes changelog bullets for changelog-relevant commit types, while
 If you prefer manual changelog edits instead of auto-writing them, replace
 `rrt-update-unreleased` with `rrt-changelog`.
 
-## Squash workflow: keep local policy, skip per-commit changelog noise
+### Squash workflow: keep local policy, skip per-commit changelog noise
 
 ```yaml
 default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-commit-subject
 ```
 
-Use this when pull requests are squash-merged and you do not want ten tiny
-commit-level changelog bullets to become one giant release footnote monster.
-Pair it with:
+Use this when pull requests are squash-merged. It keeps ten tiny commit-level
+changelog bullets from becoming one giant release footnote monster. Pair it with:
 
 - `changelog_workflow = "squash"` in repo config
 - GitHub Action `changelog-strategy: "auto"` or `"release-only"`
@@ -1613,6 +2006,12 @@ Pair it with:
 | `rrt-artifacts-check` | manual | Verify artifact hashes match the committed lock (strict by default) |
 | `rrt-artifacts-snapshot` | manual | Snapshot artifact hashes without running generation commands |
 | `rrt-tree-check` | pre-push | Validate project tree structure against the committed `.rrt/tree.lock.toml` |
+| `rrt-tree-update` | pre-commit | Refresh `.rrt/tree.lock.toml` from tracked paths; writes only when the structure changed |
+| `rrt-tree-board` | pre-commit | Advisory board of the files the branch adds, removes or renames; does not block a commit for undeclared files or a missing base; invalid config or a git failure still fails |
+| `rrt-hooks lock-merge` | git merge driver | Merge `.rrt/tree.lock.toml` three-way by path set, so concurrent branches rarely conflict |
+| `rrt-docs-map-update` | pre-commit | Regenerate per-directory purpose docs with `rrt docs map` |
+| `rrt-docs-map-check` | manual | Fail when a per-directory purpose doc is stale against its source directory |
+| `rrt-arch-check` | pre-commit / pre-push | Check the tree against `[tool.rrt.architecture]` and its findings baseline |
 | `rrt-drift-check` | pre-push | Verify agent-facing surfaces match the committed `.rrt/drift.lock.toml` |
 | `rrt-changelog-postcorrect` | manual | Consolidate fragmented changelog entries after a squash merge |
 | `rrt-sync` | manual | List upstream releases newer than the current version |
@@ -1622,7 +2021,7 @@ Pair it with:
 | `rrt-tag-check` | pre-push | Validate existing git tags follow the configured naming convention |
 
 `rrt-update-unreleased` and `rrt-changelog` are alternatives for the
-incremental workflow. You usually want one or the other, not both.
+incremental workflow.
 
 ## Optional guards
 
@@ -1636,7 +2035,7 @@ clean repository before publishing work:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-dirty-tree
         stages: [pre-push]
@@ -1644,9 +2043,8 @@ repos:
 
 ### Doctor check
 
-`rrt-doctor` runs `rrt doctor` against the repository's core automation wiring
-so you can confirm hook and CI surfaces are configured before a release or
-automation rollout:
+`rrt-doctor` runs `rrt doctor` against the repository's core automation wiring.
+Use it to confirm hook and CI surfaces are configured before a release:
 
 ```bash
 pre-commit run rrt-doctor --hook-stage manual
@@ -1681,13 +2079,86 @@ layout changes before they reach the remote:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-tree-check
         stages: [pre-push]
 ```
 
-Generate or refresh the lock with `rrt tree --lock`.
+Generate or refresh the lock with `rrt tree --snapshot`.
+
+### Tree update and merge driver
+
+`rrt-tree-update` runs `rrt tree --snapshot` and writes the lock only when
+the tracked structure changed. Stage it in `pre-commit` so the lock follows
+every commit. Lock lines are ordered by path hash, so neighbouring names rarely collide.
+
+When two branches still touch the lock, register `rrt-hooks lock-merge` as a
+git merge driver. It merges the three path sets, so concurrent branches rarely
+conflict. Add the `.gitattributes` line once and commit it:
+
+```text
+.rrt/tree.lock.toml merge=rrt-tree-lock
+```
+
+The driver itself lives in `.git/config`, which git does not share. Every
+clone must run these commands once:
+
+```bash
+git config merge.rrt-tree-lock.name "rrt tree lock"
+git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"
+```
+
+Without them git falls back to its normal text merge. Nothing breaks, but the lock may conflict.
+A legacy or unparsable side makes the driver exit 1 and leave git's normal conflict.
+A legacy merge base is treated as empty, so the merge keeps both sides.
+Whatever the driver cannot settle is fixed by running `rrt tree --snapshot` on the merged tree.
+
+Projects that install `rrt-hooks` only through pre-commit have no `rrt-hooks` on
+`PATH`. Register the driver through `uvx` instead:
+
+```bash
+git config merge.rrt-tree-lock.driver "uvx --from repo-release-tools rrt-hooks lock-merge %O %A %B %P"
+```
+
+### Tree board
+
+`rrt-tree-board` shows what the branch brings in: the files it adds, removes or
+renames. Each undeclared file gets the command that declares or removes it. The
+hook is advisory, even with `board_strict` set: it diffs the index and passes
+`--no-strict --allow-unreachable-base`. A clone without `origin` warns and the commit
+goes on. Invalid config or a git failure still fails the hook. The hook always passes,
+so the manifest sets `verbose: true`. Without it pre-commit hides the board on success:
+
+```yaml
+repos:
+  - repo: https://github.com/Anselmoo/repo-release-tools
+    rev: v2.0.0
+    hooks:
+      - id: rrt-tree-board
+```
+
+For a hard gate run `rrt-hooks tree-board --strict`, or use the `check-tree-board` action input.
+Lefthook prints a command's output by default, so a `run: rrt-hooks tree-board --staged
+--no-strict --allow-unreachable-base` command needs no extra key.
+
+### Architecture check
+
+`rrt-arch-check` runs `rrt arch check --strict` against
+`[tool.rrt.architecture]`. It fails on a finding missing from
+`.rrt/architecture.baseline.toml`, or on a stale baseline entry. Add
+`--check-templates` to also self-test every `.rrt/templates/` kind:
+
+```yaml
+repos:
+  - repo: https://github.com/Anselmoo/repo-release-tools
+    rev: v2.0.0
+    hooks:
+      - id: rrt-arch-check
+        args: [--check-templates]
+```
+
+Seed or shrink the baseline with `rrt arch baseline`.
 
 ### Drift check
 
@@ -1698,7 +2169,7 @@ Pair it with `pre-push` to prevent publishing stale agent interfaces:
 ```yaml
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-drift-check
         stages: [pre-push]
@@ -1710,8 +2181,7 @@ Update the lock with `rrt drift snapshot`.
 
 `rrt-sync` lists upstream releases that are strictly newer than the current
 project version. It is a read-only informational hook registered at the
-`manual` stage — useful in release pipelines to decide whether a bump is
-needed:
+`manual` stage. Use it in release pipelines to decide whether a bump is needed:
 
 ```bash
 # List newer versions one per line
@@ -1726,18 +2196,20 @@ See `[tool.rrt.upstream]` config and the `rrt sync` command for details.
 ### Config reference & validation
 
 `rrt-config-validate` gates commits and pushes by validating the `[tool.rrt]`
-config — checking that version targets resolve, pin targets reference known
-files, and the overall structure is well-formed. `docs/rrt-config-reference.toml`
-is schema-generated; `rrt-config-reference-check` (manual stage) fails the hook
-run when the file is stale relative to the current schema. (Regenerating and
-staging that file on each commit is repo self-tooling — wire a local
+config. It checks that version targets resolve, that pin targets reference known
+files, and that the structure is well-formed. `docs/rrt-config-reference.toml`
+is schema-generated. `rrt-config-reference-check` (manual stage) fails the hook
+run when that file is stale relative to the current schema.
+
+Regenerating and staging the reference on each commit is repo self-tooling. Wire
+a local
 `bash -c 'rrt config --reference --check || (rrt config --reference && git add …)'`
-hook in your own `.pre-commit-config.yaml` if you vendor the reference.)
+hook in your own `.pre-commit-config.yaml` if you vendor the reference.
 
 ### Changelog lint
 
-`rrt-changelog-lint` enforces changelog entry style on every `pre-commit` run —
-requiring sentence case, capping entry length, and rejecting duplicate bullets
+`rrt-changelog-lint` enforces changelog entry style on every `pre-commit` run.
+It requires sentence case, caps entry length, and rejects duplicate bullets
 before they accumulate.
 
 ### Tag check
@@ -1907,11 +2379,42 @@ rrt-hooks commit-msg "$1"
 | Validate commit subject | `rrt-commit-subject` (commit-msg) | `rrt-commit-subject {1}` | `rrt-hooks commit-msg "$1"` |
 | Validate branch name | `rrt-branch-name` (pre-commit) | `rrt-hooks pre-commit` | `rrt-hooks pre-commit` |
 | Pre-push unreleased guard | `rrt-changelog` or `rrt-dirty-tree` | `rrt-hooks check-changelog --subject "$(git log -1 --format=%s)" --strategy unreleased` | `rrt-hooks check-changelog --subject "$(git log -1 --format=%s)" --strategy unreleased` |
+
+## Caveats
+
+- Under `changelog_workflow = "squash"` the changelog hooks stay configured but do
+  nothing. You can leave them during migration. The cleaner setup is to remove them
+  and keep only the non-changelog policy hooks.
+- `rrt-update-unreleased` and `rrt-changelog` overlap. Enable one, not both.
+- Commit-msg hooks only fire when `commit-msg` is listed in
+  `default_install_hook_types`. A missing entry skips them silently.
+- `rrt-dirty-tree` fails an ordinary `pre-commit` run, because the working tree is
+  dirty at that point. Register it at `pre-push` or the manual stage.
+- Lefthook and husky call `rrt-hooks` directly. Install `repo-release-tools` first so
+  the binary is on `PATH`.
+- Husky hook files must be executable. Run `chmod +x .husky/<hook>` after creating
+  each one.
+
+## Related docs
+
+- [Hook & Action reference](/repo-release-tools/agent-instructions/) for
+  ready-to-paste agent prompts
+- [GitHub Action](/repo-release-tools/action/) for the CI counterpart of these hooks
+- [`rrt doctor`](/repo-release-tools/commands/doctor/) to verify hook and CI wiring
+- [`rrt branch`](/repo-release-tools/commands/branch/) for the branch naming the
+  hooks enforce
 """
 
 AGENT_INSTRUCTIONS_DOC = """# Hook & Action Reference
 
 *Static context for agents: read this before using any prompt block below.*
+
+## Overview
+
+This page is static context for agents working on `repo-release-tools`. It lists the
+entry points, key files, and verification commands. It then gives ready-to-paste prompt
+blocks for pre-commit and lefthook setup. Read the context first, then use a prompt
+block unchanged.
 
 ## Agent context
 
@@ -1936,11 +2439,12 @@ uv run pytest tests/test_hooks.py -x -q   # fast unit tests
 uvx pre-commit run --all-files             # lint (ruff, line-length 100)
 ```
 
-**Assumptions:** `pre-commit`, `lefthook`, and `uv` are already installed. Do not recommend `brew install`, `pip install pre-commit`, or `apt install` for these tools.
-
 ---
 
-## pre-commit / lefthook
+## Examples
+
+Each block below is a ready-to-paste prompt for pre-commit or lefthook setup. Use one
+verbatim.
 
 ### Activate pre-commit hooks
 
@@ -2004,13 +2508,28 @@ default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
   - repo: https://github.com/Anselmoo/repo-release-tools
-    rev: v1.17.1
+    rev: v2.0.0
     hooks:
       - id: rrt-branch-name
       - id: rrt-update-unreleased
       - id: rrt-commit-subject
 ```
 ````
+
+## Caveats
+
+- `rrt-hooks` is an installed binary, not a uvx shortcut. Do not write
+  `uvx --from repo-release-tools rrt-hooks …` in `lefthook.yml`.
+- Commit-msg hooks need `commit-msg` in `default_install_hook_types`. Omitting it
+  silently skips `rrt-update-unreleased` and `rrt-commit-subject`.
+- `pre-commit`, `lefthook`, and `uv` are assumed installed. Do not recommend
+  `brew install`, `pip install pre-commit`, or `apt install` for these tools.
+
+## Related docs
+
+- [Hooks](/repo-release-tools/commands/hooks/) for the full hook catalogue
+- [GitHub Action](/repo-release-tools/action/) for CI-side enforcement
+- [`rrt` CLI](/repo-release-tools/commands/rrt-cli/) for the developer commands
 """
 
 # Ordered source-owned topic docs for docs generation.

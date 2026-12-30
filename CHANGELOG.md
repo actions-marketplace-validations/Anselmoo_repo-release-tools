@@ -1,5 +1,99 @@
 ## [Unreleased]
 
+### Added
+- **bump**: follow pin_policy and add --pin-sync
+- **pins**: add the pin_policy config key
+
+### Fixed
+- close review findings on pins, locks and image tags
+- **bump**: keep the .rrt locks current across a bump
+- **bump**: announce when a changelog section is generated
+- **mcp**: survive a process that exits at the rrt_init_run timeout
+- **pins**: replace the full pinned version including its suffix
+
+## [2.0.0] - 2026-12-11
+### Breaking Changes
+- **tree**: `.rrt/tree.lock.toml` uses schema 2: git-tracked leaf paths only, hash-ordered, no timestamps or totals. rrt 1.x cannot read it, so every clone and CI job needs rrt 2.0
+- **tree**: the lock lists symlinks as leaves and leaves out untracked files and implied parent directories, so the first `rrt tree --snapshot` rewrites most of the file
+- **docs**: `.rrt/docs_map.lock.toml` is retired. `rrt docs map --check` compares the target files directly, and `[tool.rrt.docs.map].lock_file` is accepted but ignored
+- **migration**: upgrade rrt to 2.0 everywhere, run `rrt tree --snapshot` on the default branch and merge it into open branches, then `git rm .rrt/docs_map.lock.toml`. Optionally add `.rrt/tree.lock.toml merge=rrt-tree-lock` to `.gitattributes` and register the driver per clone: `git config merge.rrt-tree-lock.driver "rrt-hooks lock-merge %O %A %B %P"`
+
+### Fixed
+- **tree**: list a symlink as a leaf and report unreadable drift and artifact files as errors
+- **tree**: keep tracked names that are not valid UTF-8 from breaking the tree lock
+- **cli**: report a lock file with merge conflict markers as a failed check with a fix instead of a traceback
+- **docs**: settle nested docs map files in one run and stop reporting drift that `on_conflict = "skip"` cannot fix
+
+### Added
+- **git**: add `rrt git catch-up`, which previews merging the default branch and with `--apply` merges it and regenerates rrt-owned files in the merge commit; MCP `rrt_git_catch_up` previews by default
+- **hooks**: add the advisory `rrt-tree-board` hook, the `check-tree-board` Action input and the read-only MCP tool `rrt_tree_board`
+- **tree**: add `rrt tree declare` and the hash-ordered `.rrt/gates.toml` for files that sit outside every gate
+- **tree**: add `rrt tree board`, which lists the files a branch adds, removes or moves against the declared gates as text, `--json` or `--markdown`, with `--strict` for CI
+- **tree**: store only git-tracked leaf paths in `.rrt/tree.lock.toml`, one per line in path-hash order with no timestamps, rewritten only when the paths change
+- **hooks**: add the `rrt-tree-update` hook and an optional `rrt-hooks lock-merge` git merge driver for the tree lock, plus `check-tree` and `check-docs-map` Action inputs
+- **docs**: `rrt docs map --check` compares each generated block with its target file, so `.rrt/docs_map.lock.toml` is no longer read or written
+- **docs**: `rrt docs map` draws README trees from git-tracked paths and strips the block from purpose files outside every target directory
+- **cli**: failing `--check` runs of `rrt tree`, `rrt artifacts`, `rrt drift`, `rrt doctor` and `rrt docs map` print one `Fix:` line and accept `--json`
+- **git**: add `rrt git generated` to list the paths rrt owns
+- **mcp**: show tree lock entry counts and hashes from the schema-aware lock summary
+
+## [1.20.0] - 2026-11-10
+### Added
+- **config**: typed `[[tool.rrt.commit_types]]` and `[[tool.rrt.branch_types]]` definitions (description, changelog section, changelog_required, bump impact, allowed commit types per branch type, slug policy); built-in types can be overridden field by field and `extra_*` lists stay as shorthand
+- **hooks**: commit-msg rejects a commit type the current branch type does not allow; errors list each type with its description; `check-commit-subject --branch` and MCP `rrt_validate_commit(branch=...)` apply the same restriction
+- **config**: `rrt config` lists every resolved commit and branch type
+- **arch**: `rrt arch check [--strict]`, `rrt arch baseline` and `rrt arch new` check and scaffold a declared `[tool.rrt.architecture]` skeleton: units, roles, layers, required files, Python layer imports read with `ast`, import-linter `layers-sync`, a shrink-only `.rrt/architecture.baseline.toml`, and `string.Template` kinds under `.rrt/templates/`
+- **arch**: `rrt-arch-check` pre-commit hook (`rrt-hooks arch-check [--check-templates] [--root PATH]`) and read-only MCP tool `rrt_arch_check`, which classifies each finding as new, baselined or stale
+
+### Fixed
+- **hooks**: require exactly one space after the colon and none before it in commit subjects (`feat:x` and `feat : x` were accepted); changelog and bump history parsing stay lenient
+- **changelog**: apply `extra_section_map` and custom commit types when rendering the changelog and `[Unreleased]` (custom-type commits were dropped)
+- **branch**: `rrt branch new`, `rrt git commit` and MCP `rrt_branch_new` accept the repository's custom types, as the hooks do
+- **hooks**: accept the Revert "…" and Reapply "…" subjects that git revert writes
+- **hooks**: accept release branches from every version group's release_branch template, with SemVer, PEP 440 or CalVer versions
+- **docs**: `rrt docs map` and the `docs-map-update` / `docs-map-check` hooks work with the default relative root (they failed with `is not in the subpath of '.'`)
+
+## [1.19.0] - 2026-11-08
+### Fixed
+- **hooks**: honour extra_commit_types in commit-msg, check-commit-subject and MCP rrt_validate_commit
+- **version**: add prerelease_base config, rrt bump --base and MCP rrt_bump base (patch|minor|major|auto)
+- **version**: start alpha/beta/rc from a final version on the next patch (1.0.0 -> 1.0.1-rc.1, was 1.0.0-rc.1)
+- **version**: make the Action detect-version step call rrt ci-version compute
+- **version**: make workspace bump exit 1 cleanly on invalid bumps and accept release
+- **version**: resolve the latest tag per tag_prefix by version precedence
+- **version**: sort pre-releases by SemVer 2.0 precedence (rc.2 < rc.10)
+
+### Added
+- **mcp**: add rrt_git_land, rrt_git_dirty_tree, rrt_git_commits_since, rrt_gate_run
+- **gate**: add rrt gate run for check lines with expected exits
+- **git**: add rrt git land — fast-forward, remove worktree, delete branch
+- **git**: add rrt git commits-since with --exclude pathspecs
+- **git**: check-dirty-tree --ignore-generated on rrt git and rrt-hooks
+- **config**: add [tool.rrt.git].generated and [[tool.rrt.gates]]
+- **git**: add checked worktree, dirty-entry and commits-since primitives
+
+### Documentation
+- **git**: document land, commits-since, generated paths and exit-code hazards
+
+## [1.18.0] - 2026-09-21
+### Added
+- **docs**: enforce the published-docstring skeleton
+- **docs**: publish fields, artifacts and docs topic pages
+- **docs**: widen generated-page validation to every topic page
+- **docs**: add unwired docstring skeleton validator
+
+### Fixed
+- **docs**: extract SOURCE_OWNED_TOPIC_DOCS via AST, not regex
+- **docs**: make publisher H1 detection fence-aware
+
+### Changed
+- **commands**: make __doc__ canonical for bump and sync
+- **docs**: drop the orphaned INDEX_DOC
+
+### Documentation
+- record the published-docstring skeleton contract
+- conform published docstrings to the skeleton
+
 ## [1.17.1] - 2026-08-30
 
 ### Fixed
